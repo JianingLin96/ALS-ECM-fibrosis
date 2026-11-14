@@ -1,0 +1,341 @@
+---
+title: "6. Cross-cohort concordance"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+```{r init}
+source("R/packages.R"); source("R/config.R"); source("R/io.R"); source("R/de.R")
+source("R/concordance.R"); source(file.path(DIR_ROOT_R, "figures.R"))
+set.seed(SEED)
+OUT   <- file.path(DIR_RESULTS, "crosscohort", RESULT_TAG, "concordance")
+PLOTS <- file.path(OUT, "plots"); dir.create(PLOTS, recursive = TRUE, showWarnings = FALSE)
+pkg_report(); config_report()
+CO   <- names(COHORTS); DISC <- CO[1]; VAL <- CO[2]
+RGS  <- unname(REGIONS)
+## stage 1 of both cohorts is required; stages 2-3 only feed sections 5 and 7
+inp <- c(); for (c in CO) inp <- c(inp, stats::setNames(
+  c(stage_file(c, "de"), stage_file(c, "enrichment"), stage_file(c, "signature")),
+  paste(c, c("de", "enrichment", "signature"), sep = "_")))
+check_inputs(inp, optional = grep("enrichment|signature", names(inp), value = TRUE))
+```
+
+> **Shared controls.** Both cohorts' exports use the **same pooled controls**; only the ALS arm
+> differs. DE errors are therefore positively correlated between cohorts, which inflates DEG
+> overlap, pi1, RRHO, the concordance correlations and ALS-vs-control AUC agreement. Read the
+> ALS-vs-control replication as a half-replication (new cases, identical controls).
+
+# 1. Inputs (from the stage outputs)
+
+```{r load}
+DE  <- lapply(stats::setNames(CO, CO), load_stage, stage = "de")
+ENR <- lapply(stats::setNames(CO, CO), function(c) tryCatch(load_stage(c, "enrichment"), error = function(e) NULL))
+SIG <- lapply(stats::setNames(CO, CO), function(c) tryCatch(load_stage(c, "signature"), error = function(e) NULL))
+matri <- DE[[DISC]]$matrisome
+div <- matri %>% dplyr::select(symbol = Gene_Symbol, Matrisome_Division, Matrisome_Category) %>%
+  dplyr::distinct(symbol, .keep_all = TRUE)
+full <- list()
+for (c in CO) for (r in names(DE[[c]]$de)) {
+  d <- DE[[c]]$de[[r]]$res
+  full[[paste(c, tolower(r))]] <- data.frame(symbol = d$symbol, baseMean = d$baseMean, LFC = d$log2FoldChange,
+                                             lfcSE = d$lfcSE, stat = d$stat, pval = d$pvalue, padj = d$padj)
+}
+matri_de <- do.call(rbind, lapply(names(full), function(k) {
+  d <- full[[k]][full[[k]]$symbol %in% div$symbol, ]
+  data.frame(cohort = sub(" .*", "", k), Region = sub(".* ", "", k), d)
+}))
+matri_de <- dplyr::left_join(matri_de, div, by = "symbol")
+isdeg <- function(p, l) !is.na(p) & p < PADJ_CUT & abs(l) > LFC_CUT
+```
+
+# 2. Matrisome log2FC concordance, overlap and reciprocal replication
+
+```{r lfc-concordance, fig.width=10, fig.height=5}
+merged <- do.call(rbind, lapply(RGS, function(r) {
+  d <- matri_de[matri_de$cohort == DISC & matri_de$Region == r, c("symbol", "LFC", "padj", "Matrisome_Division")]
+  v <- matri_de[matri_de$cohort == VAL  & matri_de$Region == r, c("symbol", "LFC", "padj")]
+  m <- merge(d, v, by = "symbol", suffixes = c("_disc", "_val"))
+  names(m)[names(m) == "Matrisome_Division"] <- "Division"
+  m$Region <- r; m[!is.na(m$LFC_disc) & !is.na(m$LFC_val), ]
+}))
+write_csv_safe(merged, file.path(OUT, "matrisome_LFC_merged.csv"))
+per_region <- function(f) do.call(rbind, lapply(RGS, function(r) f(merged[merged$Region == r, ], r)))
+conc_stats <- per_region(function(m, r) {
+  s <- isdeg(m$padj_disc, m$LFC_disc) & isdeg(m$padj_val, m$LFC_val)
+  data.frame(Region = r, n_matrisome = nrow(m),
+             Spearman = round(stats::cor(m$LFC_disc, m$LFC_val, method = "spearman"), 3),
+             Pearson  = round(stats::cor(m$LFC_disc, m$LFC_val), 3), n_sig_both = sum(s),
+             pct_concordant_dir = if (sum(s)) round(100 * mean(sign(m$LFC_disc[s]) == sign(m$LFC_val[s])), 1) else NA)
+})
+write_csv_safe(conc_stats, file.path(OUT, "matrisome_concordance_summary.csv")); print(conc_stats, row.names = FALSE)
+
+overlap_tbl <- per_region(function(m, r) {
+  ds <- isdeg(m$padj_disc, m$LFC_disc); vs <- isdeg(m$padj_val, m$LFC_val)
+  ft <- stats::fisher.test(table(factor(ds, c(FALSE, TRUE)), factor(vs, c(FALSE, TRUE))))
+  data.frame(Region = r, n_tested = nrow(m), sig_discovery = sum(ds), sig_validation = sum(vs),
+             sig_both = sum(ds & vs), up_in_both = sum(ds & vs & m$LFC_disc > 0 & m$LFC_val > 0),
+             down_in_both = sum(ds & vs & m$LFC_disc < 0 & m$LFC_val < 0),
+             discordant = sum(ds & vs & sign(m$LFC_disc) != sign(m$LFC_val)),
+             fisher_OR = round(unname(ft$estimate), 2), fisher_OR_low = round(ft$conf.int[1], 2),
+             fisher_OR_high = round(ft$conf.int[2], 2), fisher_p = signif(ft$p.value, 3))
+})
+write_csv_safe(overlap_tbl, file.path(OUT, "matrisome_DEG_overlap.csv")); print(overlap_tbl, row.names = FALSE)
+
+recip <- per_region(function(m, r) {
+  ds <- isdeg(m$padj_disc, m$LFC_disc); vs <- isdeg(m$padj_val, m$LFC_val)
+  dr <- function(s) if (sum(s)) round(100 * mean(sign(m$LFC_disc[s]) == sign(m$LFC_val[s])), 1) else NA
+  rh <- function(s) if (sum(s) > 2) round(stats::cor(m$LFC_disc[s], m$LFC_val[s], method = "spearman"), 3) else NA
+  rbind(data.frame(Region = r, Direction = "discovery -> validation", anchor = paste("sig in", DISC),
+                   n_anchor = sum(ds), pct_same_dir = dr(ds), rho_in_anchor = rh(ds)),
+        data.frame(Region = r, Direction = "validation -> discovery", anchor = paste("sig in", VAL),
+                   n_anchor = sum(vs), pct_same_dir = dr(vs), rho_in_anchor = rh(vs)))
+})
+write_csv_safe(recip, file.path(OUT, "matrisome_reciprocal_replication.csv"))
+
+lab <- conc_stats; lim <- max(abs(c(merged$LFC_disc, merged$LFC_val)))
+lab$label <- sprintf("rho=%.2f | r=%.2f\n%d sig-both, %s%% concordant", lab$Spearman, lab$Pearson,
+                     lab$n_sig_both, lab$pct_concordant_dir)
+p <- ggplot(merged, aes(LFC_disc, LFC_val)) + geom_hline(yintercept = 0, colour = "grey70") +
+  geom_vline(xintercept = 0, colour = "grey70") + geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_point(aes(colour = Division), alpha = 0.55, size = 1.3) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, colour = "black", linewidth = 0.5) +
+  geom_text(data = lab, aes(x = -lim * 0.95, y = lim * 0.9, label = label), hjust = 0, vjust = 1, size = 3, inherit.aes = FALSE) +
+  facet_wrap(~ Region) + coord_equal(xlim = c(-lim, lim), ylim = c(-lim, lim)) +
+  scale_colour_manual(values = PAL_DIVISION, na.value = "grey70") +
+  labs(title = sprintf("Matrisome log2FC concordance - %s vs %s", DISC, VAL), x = paste(DISC, "log2FC"), y = paste(VAL, "log2FC")) +
+  theme_bw(base_size = 12) + theme(legend.position = "bottom")
+print(p); save_fig(p, file.path(PLOTS, "matrisome_LFC_concordance_scatter.tiff"), 10, 5)
+```
+
+## 2.1 UpSet -- matrisome DEGs across the four cohort x region sets
+
+```{r upset, fig.width=9, fig.height=5.5}
+sets_of <- function(dir = c("any", "up", "down")) {
+  dir <- match.arg(dir)
+  s <- lapply(stats::setNames(names(full), names(full)), function(k) {
+    d <- matri_de[matri_de$cohort == sub(" .*", "", k) & matri_de$Region == sub(".* ", "", k), ]
+    k2 <- isdeg(d$padj, d$LFC) & (dir == "any" | (dir == "up" & d$LFC > 0) | (dir == "down" & d$LFC < 0))
+    unique(d$symbol[k2]) })
+  s
+}
+for (dir in c("any", "up", "down")) {
+  s <- sets_of(dir); allg <- sort(unique(unlist(s)))
+  memb <- data.frame(symbol = allg); for (nm in names(s)) memb[[nm]] <- allg %in% s[[nm]]
+  memb$n_sets <- rowSums(memb[names(s)])
+  memb$in_both_cohorts <- rowSums(memb[grep(DISC, names(s), value = TRUE)]) > 0 &
+                          rowSums(memb[grep(VAL,  names(s), value = TRUE)]) > 0
+  fn <- if (dir == "any") "matrisome_DEG_upset_membership.csv" else sprintf("matrisome_DEG_upset_%s_membership.csv", dir)
+  write_csv_safe(memb, file.path(OUT, fn))
+  cat(sprintf("%s: in all four = %d (%s)\n", dir, sum(memb$n_sets == 4), paste(memb$symbol[memb$n_sets == 4], collapse = ", ")))
+  if (sum(lengths(s) > 0) >= 2) {
+    o <- UpSetR::upset(UpSetR::fromList(s), nsets = 4, order.by = "freq", nintersects = NA,
+                       main.bar.color = c(any = "grey25", up = "#B2182B", down = "#2166AC")[[dir]],
+                       sets.bar.color = c("#3B4A6B", "#6B7BA8", "#E64B35", "#F2A18C"))
+    grDevices::tiff(file.path(PLOTS, sprintf("upset_matrisome_DEG_%s.tiff", dir)), width = 9, height = 5.5, units = "in", res = 300)
+    print(o); invisible(grDevices::dev.off())
+  }
+}
+```
+
+# 3. Four-way log2FC concordance (all / significant / matrisome / significant matrisome)
+
+```{r fourway, fig.width=10, fig.height=9}
+m4 <- Reduce(function(a, b) dplyr::full_join(a, b, by = "symbol"), lapply(names(full), function(k) {
+  d <- full[[k]][!duplicated(full[[k]]$symbol), c("symbol", "LFC", "padj")]
+  names(d)[-1] <- paste0(c("LFC_", "padj_"), k); d }))
+lc <- paste0("LFC_", names(full)); pc <- paste0("padj_", names(full))
+tested <- rowSums(is.na(as.matrix(m4[, lc]))) == 0
+sig_any <- rowSums((as.matrix(m4[, pc]) < PADJ_CUT) & (abs(as.matrix(m4[, lc])) > LFC_CUT), na.rm = TRUE) > 0
+is_m <- m4$symbol %in% div$symbol
+scopes <- list(all_genes = list("All genes", tested), all_sig_genes = list("All significant genes", tested & sig_any),
+               all_matrisome = list("All matrisome genes", tested & is_m),
+               sig_matrisome = list("Significant matrisome genes", tested & sig_any & is_m))
+cl_all <- list(); hp <- list()
+for (sc in names(scopes)) {
+  d <- m4[scopes[[sc]][[2]], lc]; n <- nrow(d); if (n < 5) next
+  cm <- stats::cor(as.matrix(d), method = "spearman", use = "pairwise.complete.obs"); dimnames(cm) <- list(names(full), names(full))
+  cl <- as.data.frame(as.table(cm)); names(cl) <- c("Set1", "Set2", "rho"); cl$Scope <- scopes[[sc]][[1]]; cl$n_genes <- n
+  cl_all[[sc]] <- cl
+  cl$Set2 <- factor(cl$Set2, levels = rev(names(full)))
+  hp[[sc]] <- ggplot(cl, aes(Set1, Set2, fill = rho)) + geom_tile(colour = "white") + geom_text(aes(label = sprintf("%.2f", rho)), size = 3.4) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-1, 1)) + coord_equal() +
+    labs(title = sprintf("%s (n = %d)", scopes[[sc]][[1]], n), x = NULL, y = NULL) +
+    theme_bw(base_size = 11) + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+}
+cor_long <- do.call(rbind, cl_all)
+write_csv_safe(cor_long, file.path(OUT, "concordance4way_correlations.csv"))
+summ <- do.call(rbind, lapply(split(cor_long[as.character(cor_long$Set1) != as.character(cor_long$Set2), ],
+                                    cor_long$Scope[as.character(cor_long$Set1) != as.character(cor_long$Set2)]),
+                              function(x) data.frame(Scope = x$Scope[1], n_genes = x$n_genes[1], mean_rho = round(mean(x$rho), 3),
+                                                     min_rho = round(min(x$rho), 3), max_rho = round(max(x$rho), 3))))
+write_csv_safe(summ, file.path(OUT, "concordance4way_summary.csv")); print(summ, row.names = FALSE)
+p <- patchwork::wrap_plots(hp, ncol = 2); print(p)
+save_fig(p, file.path(PLOTS, "concordance4way_ALLscopes_heatmaps.tiff"), 10, 9)
+```
+
+# 4. Replication diagnostics -- noise, pi1, expression-filtered rho, RRHO
+
+```{r replication, fig.width=9, fig.height=4.5}
+pairs <- lapply(RGS, function(r) c(paste(DISC, r), paste(VAL, r)))
+noise <- do.call(rbind, lapply(names(full), function(k) { d <- full[[k]]
+  data.frame(analysis = k, n_tested = sum(is.finite(d$LFC)), n_sig = sum(isdeg(d$padj, d$LFC)),
+             sd_LFC = round(stats::sd(d$LFC, na.rm = TRUE), 3), median_lfcSE = round(stats::median(d$lfcSE, na.rm = TRUE), 3)) }))
+write_csv_safe(noise, file.path(OUT, "replication_power_noise_summary.csv")); print(noise, row.names = FALSE)
+pi1_of <- function(a, b) { g <- a$symbol[isdeg(a$padj, a$LFC)]; pi1_est(b$pval[match(intersect(g, b$symbol), b$symbol)]) }
+pi_tbl <- do.call(rbind, lapply(pairs, function(pr) data.frame(region = sub(".* ", "", pr[1]),
+  pi1_disc_DEGs_in_val = round(pi1_of(full[[pr[1]]], full[[pr[2]]]), 3),
+  pi1_val_DEGs_in_disc = round(pi1_of(full[[pr[2]]], full[[pr[1]]]), 3))))
+write_csv_safe(pi_tbl, file.path(OUT, "replication_pi1.csv")); print(pi_tbl, row.names = FALSE)
+bm <- do.call(rbind, lapply(pairs, function(pr) {
+  m <- merge(full[[pr[1]]][, c("symbol", "LFC", "baseMean")], full[[pr[2]]][, c("symbol", "LFC", "baseMean")], by = "symbol", suffixes = c("_a", "_b"))
+  do.call(rbind, lapply(REPL_BASEMEAN_GRID, function(th) { k <- m$baseMean_a > th & m$baseMean_b > th
+    data.frame(pair = paste(pr, collapse = " vs "), baseMean_gt = th, n = sum(k),
+               spearman = if (sum(k) > 5) round(stats::cor(m$LFC_a[k], m$LFC_b[k], method = "spearman"), 3) else NA) })) }))
+write_csv_safe(bm, file.path(OUT, "replication_baseMean_filtered_spearman.csv"))
+rr <- do.call(rbind, lapply(pairs, function(pr) rrho_curve(full[[pr[1]]], full[[pr[2]]], sub(".* ", "", pr[1]))))
+write_csv_safe(rr, file.path(OUT, "replication_RRHO_overlap_curves.csv"))
+sstat <- do.call(rbind, lapply(pairs, function(pr) {
+  m <- merge(full[[pr[1]]][, c("symbol", "stat")], full[[pr[2]]][, c("symbol", "stat")], by = "symbol", suffixes = c("_a", "_b"))
+  data.frame(pair = paste(pr, collapse = " vs "), spearman_signedstat = round(stats::cor(m$stat_a, m$stat_b, method = "spearman", use = "complete.obs"), 3),
+             n = sum(is.finite(m$stat_a) & is.finite(m$stat_b))) }))
+write_csv_safe(sstat, file.path(OUT, "replication_signedstat_spearman.csv"))
+p <- ggplot(rr, aes(k, neglog10p, colour = direction)) + geom_line(linewidth = 0.9) + geom_point(size = 1.2) +
+  facet_wrap(~ region) + scale_colour_manual(values = PAL_DIRECTION[c("up", "down")]) +
+  labs(title = "RRHO-style directional overlap (signed Wald stat)", x = "top-k genes", y = "-log10(hypergeometric p)") + theme_bw(base_size = 12)
+print(p); save_fig(p, file.path(PLOTS, "replication_RRHO_curves.tiff"), 9, 4.5)
+```
+
+# 5. Enrichment across cohorts -- matrisome NES and the combined dotplot
+
+```{r nes, fig.width=8, fig.height=8}
+if (all(!vapply(ENR, is.null, logical(1)))) {
+  nes <- do.call(rbind, lapply(CO, function(c) { d <- ENR[[c]]$gsea_summary
+    data.frame(Region = tolower(d$Region), Subset = d$Subset, NES = d$NES, p.adjust = d$p.adjust, Cohort = c) }))
+  write_csv_safe(nes, file.path(OUT, "matrisome_NES_both_cohorts.csv"))
+  p <- ggplot(nes, aes(Region, NES, fill = Cohort)) + geom_col(position = position_dodge(0.75), width = 0.7) +
+    geom_hline(yintercept = 0) + facet_wrap(~ Subset) +
+    labs(title = "Matrisome GSEA NES - both cohorts", x = NULL) + theme_bw(base_size = 12) + theme(legend.position = "bottom")
+  print(p); save_fig(p, file.path(PLOTS, "matrisome_NES_comparison.tiff"), 9, 4.5)
+
+  ## GO ECM terms: significant (p.adj < ECM_DOT_PADJ) in >= 1 cohort x region, top ECM_DOT_TOP
+  go_ecm <- do.call(rbind, lapply(CO, function(c) do.call(rbind, lapply(names(ENR[[c]]$go), function(r) {
+    g <- ENR[[c]]$go[[r]]; if (is.null(g)) return(NULL); d <- as.data.frame(g)
+    d <- d[stringr::str_detect(d$Description, stringr::regex(ECM_TERM_PATTERN, ignore_case = TRUE)), ]
+    if (!nrow(d)) return(NULL)
+    data.frame(Cohort = c, Region = r, Layer = "GO: ECM", ID = d$ID, ONTOLOGY = d$ONTOLOGY, Term = d$Description,
+               NES = d$NES, p.adjust = d$p.adjust) }))))
+  keep <- go_ecm[!is.na(go_ecm$p.adjust) & go_ecm$p.adjust < ECM_DOT_PADJ, ]
+  ## GO redundancy reduction, same rule as the other GO plots (GO_SIMPLIFY: Wang, cutoff 0.7; 2026-11-13).
+  ## Done ONCE on the union of candidate terms (not per dataset), so every column shows the same rows:
+  ## terms ranked by their best p.adj across cohort x region; a term is dropped if its Wang
+  ## similarity to an already-kept, better-ranked term of the same ontology exceeds the cutoff.
+  cand <- keep %>% dplyr::group_by(ID, ONTOLOGY, Term) %>% dplyr::summarise(p = min(p.adjust), .groups = "drop") %>%
+    dplyr::arrange(p)
+  kept <- character(0)
+  for (o in unique(cand$ONTOLOGY)) {
+    ids <- cand$ID[cand$ONTOLOGY == o]
+    sd  <- GOSemSim::godata(org.Hs.eg.db::org.Hs.eg.db, ont = o, keytype = "SYMBOL")
+    sim <- GOSemSim::termSim(ids, ids, semData = sd, method = GO_SIMPLIFY$measure)
+    k <- character(0)
+    for (id in ids) if (!length(k) || all(is.na(sim[id, k]) | sim[id, k] <= GO_SIMPLIFY$cutoff)) k <- c(k, id)
+    kept <- c(kept, k)
+  }
+  cand <- cand[cand$ID %in% kept, ]
+  cat(sprintf("GO ECM terms (p.adj < %.2f in >= 1 cohort x region): %d -> %d after Wang simplification (cutoff %.1f)\n",
+              ECM_DOT_PADJ, length(unique(keep$ID)), nrow(cand), GO_SIMPLIFY$cutoff))
+  keep <- utils::head(cand$Term, ECM_DOT_TOP)
+  go_ecm <- go_ecm[, setdiff(names(go_ecm), c("ID", "ONTOLOGY"))]
+  comb <- rbind(go_ecm[go_ecm$Term %in% keep, ],
+                data.frame(Cohort = nes$Cohort, Region = tools::toTitleCase(nes$Region), Layer = "Matrisome",
+                           Term = paste0("Matrisome: ", nes$Subset), NES = nes$NES, p.adjust = nes$p.adjust))
+  comb$col <- factor(paste(comb$Cohort, comb$Region), levels = unlist(lapply(CO, paste, c("Cervical", "Lumbar"))))
+  comb$neglog10padj <- -log10(pmax(comb$p.adjust, 1e-10))
+  DOT_TERM_SIZE <- 14   # y-axis term font in pt (was the theme default, ~11); plot stays 8 x 8 in
+  write_csv_safe(comb, file.path(OUT, "GSEA_combined_GO_matrisome_bothcohorts.csv"))
+  p <- ggplot(comb, aes(col, Term)) + geom_point(aes(size = neglog10padj, colour = NES)) +
+    geom_point(data = comb[comb$p.adjust < ECM_DOT_PADJ, ], aes(size = neglog10padj), shape = 1, stroke = 0.7, colour = "black") +
+    scale_colour_gradient2(low = "#2166AC", mid = "grey90", high = "#B2182B") +
+    scale_size_continuous(range = c(1.5, 7), name = "-log10(p.adjust)") +
+    scale_y_discrete(labels = function(x) stringr::str_wrap(x, 30)) +
+    facet_grid(Layer ~ ., scales = "free_y", space = "free_y") +
+    labs(title = sprintf("GO '%s' + matrisome GSEA - both cohorts\n(ring = p.adj < %.2f)", ECM_TERM_PATTERN, ECM_DOT_PADJ),
+         subtitle = sprintf("GO terms redundancy-reduced (Wang, cutoff %.1f)", GO_SIMPLIFY$cutoff), x = NULL, y = NULL) +
+    theme_bw(base_size = 14) + theme(axis.text.x = element_text(angle = 30, hjust = 1), strip.text.y = element_text(angle = 0), plot.title.position = "plot",
+                                     axis.text.y = element_text(size = DOT_TERM_SIZE))   # term font (pt)
+  print(p); save_fig(p, file.path(PLOTS, "GSEA_combined_GO_matrisome_dotplot_bothcohorts.tiff"), 8, 8)
+}
+```
+
+# 6. ECM family DEG dotplots
+
+```{r ecm-family, fig.width=7, fig.height=12}
+de4 <- matri_de; de4$dataset <- paste(de4$cohort, de4$Region)
+fam <- ecm_families(unique(de4$symbol))
+plot_df <- do.call(rbind, lapply(names(fam), function(f) {
+  d <- de4[de4$symbol %in% fam[[f]], ]; if (!nrow(d)) return(NULL)
+  data.frame(family = f, gene = d$symbol, dataset = d$dataset, log2FC = d$LFC, padj = d$padj,
+             neglogp = -log10(pmax(d$padj, 1e-300)), sig = isdeg(d$padj, d$LFC)) }))
+gl <- unique(unlist(lapply(names(fam), function(f) intersect(fam[[f]], unique(de4$symbol)))))
+plot_df$family <- factor(plot_df$family, levels = names(fam)); plot_df$gene <- factor(plot_df$gene, levels = rev(gl))
+plot_df$dataset <- factor(plot_df$dataset, levels = names(full))
+write_csv_safe(plot_df, file.path(OUT, "ECM_family_DEG_dotplot.csv"))
+rep_stats <- do.call(rbind, lapply(split(plot_df, list(plot_df$family, plot_df$gene), drop = TRUE), function(x) {
+  s <- sign(x$log2FC[!is.na(x$log2FC)]); s <- s[s != 0]
+  data.frame(family = x$family[1], gene = x$gene[1], n_sig_cols = sum(x$sig, na.rm = TRUE), n_cols = nrow(x),
+             same_dir = length(unique(s)) <= 1) }))
+write_csv_safe(rep_stats, file.path(OUT, "ECM_family_reproducibility.csv"))
+make_dot <- function(df, title) ggplot(df, aes(dataset, gene)) + geom_point(aes(colour = log2FC, size = neglogp)) +
+  geom_point(data = df[df$sig, ], aes(size = neglogp), shape = 21, fill = NA, colour = "black", stroke = 0.6) +
+  scale_colour_gradient2(low = "blue", mid = "white", high = "red") + scale_size_continuous(name = "-log10(padj)", range = c(1, 6)) +
+  facet_grid(family ~ ., scales = "free_y", space = "free_y") + labs(title = title, x = NULL, y = NULL) +
+  theme_bw(base_size = 11) + theme(axis.text.x = element_text(angle = 45, hjust = 1), strip.text.y = element_text(angle = 0))
+p <- make_dot(plot_df, "ECM family DEGs - both cohorts"); print(p)
+save_fig(p, file.path(PLOTS, "ECM_family_DEG_dotplot_faceted.tiff"), 7, max(6, 0.16 * nlevels(plot_df$gene) + 2))
+kg <- as.character(rep_stats$gene[rep_stats$n_sig_cols >= ECM_MIN_SIG_COLS])
+pr <- plot_df[plot_df$gene %in% kg, ]; pr$gene <- droplevels(pr$gene)
+p <- make_dot(pr, sprintf("Reproducible ECM family DEGs (DEG in >= %d/4) - star = established ALS/ECM gene", ECM_MIN_SIG_COLS)) +
+  scale_y_discrete(labels = function(x) ifelse(x %in% ECM_HIGHLIGHT, paste0(x, " *"), x))
+print(p); save_fig(p, file.path(PLOTS, "ECM_family_DEG_dotplot_reproducible.tiff"), 7, max(4, 0.22 * nlevels(pr$gene) + 2))
+```
+
+# 7. Signature performance across cohorts (ALS-vs-control distinguishing AUC + disease-duration Cox HR)
+
+```{r sig-perf, fig.width=12, fig.height=7}
+if (all(!vapply(SIG, is.null, logical(1)))) {
+  key <- c("cohort", "region", "signature", "method")
+  dg <- do.call(rbind, lapply(CO, function(c) data.frame(cohort = c, SIG[[c]]$diag_summary)))
+  cx <- do.call(rbind, lapply(CO, function(c) data.frame(cohort = c, SIG[[c]]$cox_summary)))
+  perf <- merge(dg[, c(key, "n_ALS", "n_CTL", "wilcox_p", "AUC", "AUC_CIlow", "AUC_CIhigh", "cliffs_delta")],
+                cx[, c(key, "n", "score_HR", "score_CIlow", "score_CIhigh", "score_p", "C_index", "C_index_CIlow", "C_index_CIhigh")],
+                by = key, all = TRUE)
+  names(perf)[names(perf) == "n"] <- "n_cox"
+  perf$dataset <- paste(perf$cohort, perf$region)
+  write_csv_safe(perf, file.path(OUT, "signature_performance_both_cohorts.csv"))
+  pf <- perf[perf$method %in% MAIN_METHODS, ]
+  pf$row <- factor(paste(pf$signature, pf$method, sep = " | "),
+                   levels = rev(as.vector(t(outer(sort(unique(pf$signature)), MAIN_METHODS, paste, sep = " | ")))))
+  hm <- function(v, lab, ttl, mid, y = TRUE) {
+    g <- ggplot(pf, aes(dataset, row, fill = .data[[v]])) + geom_tile(colour = "white") + geom_text(aes(label = .data[[lab]]), size = 3.6) +
+      scale_fill_gradient2(low = "#4575B4", mid = "#FFFFBF", high = "#D73027", midpoint = mid, name = NULL) +
+      labs(title = ttl, x = NULL, y = NULL) + theme_minimal(base_size = 12) +
+      theme(axis.text.x = element_text(angle = 30, hjust = 1), panel.grid = element_blank(), legend.position = "bottom")
+    if (!y) g <- g + theme(axis.text.y = element_blank()); g }
+  pf$lab_auc <- sprintf("%.2f", pf$AUC)
+  pf$lab_hr  <- paste0(sprintf("%.2f", pf$score_HR), ifelse(!is.na(pf$score_p) & pf$score_p < 0.05, "*", ""))
+  p <- hm("AUC", "lab_auc", "Distinguishing AUC (ALS vs control)", 0.75) + hm("score_HR", "lab_hr", "Cox HR per 1 SD (duration)", 1, FALSE) +
+    patchwork::plot_annotation(title = "Signature performance across cohorts",
+                               subtitle = "* p<0.05 on HR only; HR > 1 = higher score, shorter duration")
+  print(p); save_fig(p, file.path(PLOTS, "signature_performance_AUC_HR.tiff"), 10, 7)
+}
+saveRDS(list(conc_stats = conc_stats, overlap = overlap_tbl, recip = recip, fourway = summ, pi1 = pi_tbl),
+        file.path(OUT, "concordance_stage.rds"))
+sessionInfo()
+```

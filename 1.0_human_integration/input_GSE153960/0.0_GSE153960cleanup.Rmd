@@ -1,0 +1,516 @@
+---
+title: "GSE153960 (NYGC ALS Consortium) — Metadata Assembly"
+author: "NINGNING"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+params:
+  # Folder that holds the GEO files and the two NYGC .csv files.
+  data_dir: "."   # this Rmd lives in input_GSE153960/ and knits there (was a hard-coded path to the old 20260724 project)
+  # Set use_cache = TRUE to load from the saved .Rdata instead of re-parsing
+  # everything from scratch. Requires that Section 4 has been run at least once.
+  use_cache: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = FALSE)
+data_dir <- params$data_dir
+out_dir  <- params$data_dir          # outputs are written back into the data folder
+```
+
+# Overview
+
+This document assembles the sample metadata for **GSE153960** (NYGC ALS
+Consortium / Target ALS post-mortem RNA-seq, Prudencio *et al.* 2020).
+
+It produces three things:
+
+1. **`geo_meta`** — the two platform series-matrix files (GPL16791 + GPL24676)
+   combined into one table.
+2. **`st3_annot`** — `ST3_RNAseq.csv` (main file) with selected clinical
+   columns pulled in from `ST1.csv`, matched on `donor_id`.
+3. **`counts`** — the RSEM raw-count matrix, cleaned and aligned to the
+   metadata above by sample (CGND-HRA) ID. This is kept in memory as the
+   `counts` R object only — it is not written to disk.
+Patient metadata are from:
+https://www.medrxiv.org/content/10.64898/2026.04.29.26350889v1?ct=
+---
+
+```{r helpers}
+# The three GEO files were uploaded as folders that each contain a single
+# file of the same name. This helper accepts either layout: a plain file, or
+# a directory holding the same-named file.
+resolve_path <- function(p) {
+  if (!file.exists(p)) stop("Path not found: ", p)
+  if (dir.exists(p)) {
+    inner <- file.path(p, basename(p))
+    if (file.exists(inner) && !dir.exists(inner)) return(inner)
+    f <- list.files(p, full.names = TRUE, recursive = FALSE)
+    f <- f[!dir.exists(f)]
+    if (length(f) >= 1L) return(f[[1]])
+    stop("No file found inside directory: ", p)
+  }
+  p
+}
+```
+
+---
+
+## Quick-load from cache
+
+If `use_cache = TRUE` (set in the YAML params above) **and** the `.Rdata`
+file from a previous run exists, all four key objects (`geo_meta`,
+`st3_annot`, `counts`, `align`) are restored from disk and Sections 1–3 are
+skipped entirely. Set `use_cache = FALSE` to force a full re-parse.
+
+```{r cache-load}
+rdata_path <- file.path(out_dir, "GSE153960_workspace.Rdata")
+
+if (isTRUE(params$use_cache) && file.exists(rdata_path)) {
+  message("Loading workspace from cache: ", rdata_path)
+  load(rdata_path)   # restores: geo_meta, st3_annot, counts, align
+  cat(sprintf(
+    "Loaded from cache:\n  geo_meta  : %d x %d\n  st3_annot : %d x %d\n  counts    : %d x %d\n  align     : %d x %d\n",
+    nrow(geo_meta),  ncol(geo_meta),
+    nrow(st3_annot), ncol(st3_annot),
+    nrow(counts),    ncol(counts),
+    nrow(align),     ncol(align)
+  ))
+  knitr::knit_exit()   # skip the rest of the document
+} else {
+  message("Running full parse (use_cache = FALSE or no cache file found).")
+}
+```
+
+---
+
+# 1. Combine the two platform series-matrix files
+
+Each series-matrix file stores samples as columns and `!Sample_*` fields as
+rows. The function below keeps only the `!Sample_*` lines, strips the
+surrounding quotes, and returns a tidy data frame (one row per sample) with:
+
+* `sample_source` — renamed from `!Sample_source_name_ch1`
+* `sample_id`     — the `CGND-HRA-xxxxx` ID taken from inside the brackets of
+  `!Sample_title` (e.g. `post-mortem tissue [CGND-HRA-00767]` -> `CGND-HRA-00767`)
+* one column per `!Sample_characteristics_ch1` row, named from its key — this
+  yields `group` from the `"group: ALS Spectrum MND"` style entries.
+
+```{r parse-series-matrix}
+parse_series_matrix <- function(path) {
+  path  <- resolve_path(path)
+  lines <- readLines(path, warn = FALSE)
+  lines <- lines[grepl("^!Sample_", lines)]
+
+  recs   <- strsplit(lines, "\t", fixed = TRUE)
+  field  <- vapply(recs, function(x) sub("^!Sample_", "", x[[1]]), character(1))
+  # drop the row label, then strip surrounding double quotes from each value
+  values <- lapply(recs, function(x) gsub('^"|"$', '', x[-1]))
+
+  pick1 <- function(name) {
+    i <- which(field == name)[1]
+    if (is.na(i)) stop("Field '", name, "' not found in ", basename(path))
+    values[[i]]
+  }
+
+  out <- data.frame(
+    geo_accession = pick1("geo_accession"),
+    sample_title  = pick1("title"),
+    sample_source = pick1("source_name_ch1"),   # <- renamed as requested
+    stringsAsFactors = FALSE
+  )
+
+  # sample_id = text inside [ ... ] of the title; NA if no bracket present
+  out$sample_id <- ifelse(
+    grepl("\\[.+\\]", out$sample_title),
+    sub(".*\\[(.+)\\].*", "\\1", out$sample_title),
+    NA_character_
+  )
+
+  # Each !Sample_characteristics_ch1 row -> one "key: value" column.
+  # The key is taken from the first sample and used as the column name.
+  for (i in which(field == "characteristics_ch1")) {
+    v   <- values[[i]]
+    key <- trimws(sub(":.*$", "", v[1]))
+    col <- gsub("[^A-Za-z0-9]+", "_", tolower(key))   # "sample id alt" -> "sample_id_alt"
+    out[[col]] <- trimws(sub("^[^:]*:[[:space:]]*", "", v))
+  }
+  out
+}
+
+sm1 <- parse_series_matrix(file.path(data_dir, "GSE153960-GPL16791_series_matrix.txt"))
+sm1$platform <- "GPL16791"
+sm2 <- parse_series_matrix(file.path(data_dir, "GSE153960-GPL24676_series_matrix.txt"))
+sm2$platform <- "GPL24676"
+
+cat("GPL16791:", nrow(sm1), "samples |  GPL24676:", nrow(sm2), "samples\n")
+```
+
+Check that the two platforms produced the same set of columns before
+combining them:
+
+```{r combine-series-matrix}
+cols_identical <- identical(sort(names(sm1)), sort(names(sm2)))
+cat("Column names identical between the two platforms:", cols_identical, "\n")
+if (!cols_identical) {
+  cat("  Only in GPL16791:", paste(setdiff(names(sm1), names(sm2)), collapse = ", "), "\n")
+  cat("  Only in GPL24676:", paste(setdiff(names(sm2), names(sm1)), collapse = ", "), "\n")
+}
+
+# stack the two platforms (use the shared columns, in a consistent order)
+common   <- intersect(names(sm1), names(sm2))
+geo_meta <- rbind(sm1[, common, drop = FALSE], sm2[, common, drop = FALSE])
+
+# put the key columns first
+front    <- c("platform", "geo_accession", "sample_title", "sample_id",
+              "sample_source", "group")
+front    <- front[front %in% names(geo_meta)]
+geo_meta <- geo_meta[, c(front, setdiff(names(geo_meta), front)), drop = FALSE]
+rownames(geo_meta) <- NULL
+
+cat("Combined GEO metadata:", nrow(geo_meta), "samples x", ncol(geo_meta), "columns\n")
+knitr::kable(head(geo_meta, 5), caption = "Combined GEO series-matrix metadata (first 5 rows)")
+```
+
+```{r series-matrix-summary}
+cat("Samples per platform:\n");    print(table(geo_meta$platform))
+cat("\n'group' values:\n");        print(table(geo_meta$group, useNA = "ifany"))
+```
+
+---
+
+# 2. ST3 (main) annotated with columns from ST1
+The original GSE153960 does not provide any patient metadata.
+The st3 and st1 metadata are from https://www.medrxiv.org/content/10.64898/2026.04.29.26350889v1?ct=
+Check the overlap of samples and merge info
+Both `.csv` files have a one-line sheet title on row 1, so the real header is
+row 2 — we read with `skip = 1`.
+
+```{r read-csv}
+read_nygc_csv <- function(file) {
+  read.csv(file, skip = 1L, header = TRUE, check.names = FALSE,
+           stringsAsFactors = FALSE, na.strings = c("NA", ""),
+           fileEncoding = "UTF-8-BOM")
+}
+
+st3 <- read_nygc_csv(file.path(data_dir, "NYGC_Flagship_ST_1_3_Metadata_ST3_RNAseq.csv"))
+st1 <- read_nygc_csv(file.path(data_dir, "NYGC_Flagship_ST_1_3_Metadata_ST1.csv"))
+
+cat("ST3 (RNAseq, main):", nrow(st3), "rows x", ncol(st3), "cols\n")
+cat("ST1 (per donor)    :", nrow(st1), "rows x", ncol(st1), "cols\n")
+```
+
+Columns requested from **ST1**: `disease_group`, `subject_group`,
+`subject_group_subcategory`, `sex_call`, `site_reported_mutations`, plus every
+column that sits **between** `site_reported_mutations` and `education_in_years`
+(exclusive of `education_in_years` itself). The "between" range is resolved by
+column position so it stays correct even if the sheet changes.
+
+```{r select-st1-columns}
+n1    <- names(st1)
+i_srm <- match("site_reported_mutations", n1)
+i_edu <- match("education_in_years",      n1)
+stopifnot(!is.na(i_srm), !is.na(i_edu), i_srm < i_edu)
+
+between_cols <- n1[(i_srm + 1):(i_edu - 1)]
+st1_keep <- c("disease_group", "subject_group", "subject_group_subcategory",
+              "sex_call", "site_reported_mutations", between_cols)
+
+cat("Columns between 'site_reported_mutations' and 'education_in_years' (",
+    length(between_cols), "):\n", sep = "")
+print(between_cols)
+cat("\nTotal ST1 columns pulled (excl. donor_id key):", length(st1_keep), "\n")
+
+st1_sub <- st1[, c("donor_id", st1_keep), drop = FALSE]
+
+# ST1 is one row per donor; de-duplicate defensively on donor_id
+dup <- duplicated(st1_sub$donor_id)
+if (any(dup)) {
+  cat("Note:", sum(dup), "duplicate donor_id row(s) in ST1 dropped (kept first).\n")
+  st1_sub <- st1_sub[!dup, , drop = FALSE]
+}
+```
+
+`disease_group` exists in **both** files. To avoid a clash and keep both
+values, any ST1 column whose name also occurs in ST3 is suffixed with `_ST1`.
+
+```{r resolve-collisions}
+clash <- intersect(st1_keep, names(st3))
+if (length(clash)) {
+  for (cc in clash)
+    names(st1_sub)[names(st1_sub) == cc] <- paste0(cc, "_ST1")
+  cat("Renamed to avoid collision with ST3:",
+      paste(paste0(clash, " -> ", clash, "_ST1"), collapse = ", "), "\n")
+} else {
+  cat("No column-name collisions with ST3.\n")
+}
+```
+
+Join ST1's columns onto ST3 by `donor_id`, keeping every ST3 row and its
+original order (a left join):
+
+```{r merge-st3-st1}
+mi       <- match(st3$donor_id, st1_sub$donor_id)
+add_cols <- setdiff(names(st1_sub), "donor_id")
+st1_add  <- st1_sub[mi, add_cols, drop = FALSE]
+rownames(st1_add) <- NULL
+
+st3_annot <- cbind(st3, st1_add)
+
+cat(sum(!is.na(mi)), "of", nrow(st3),
+    "ST3 rows matched a donor_id in ST1.\n")
+unmatched <- unique(st3$donor_id[is.na(mi)])
+if (length(unmatched))
+  cat("Donors with no ST1 record:", paste(head(unmatched, 20), collapse = ", "),
+      if (length(unmatched) > 20) "..." else "", "\n")
+
+cat("\nAnnotated ST3 table:", nrow(st3_annot), "rows x", ncol(st3_annot), "cols\n")
+knitr::kable(head(st3_annot[, c("rna_id", "donor_id", "disease_group",
+                                names(st1_add))], 5),
+             caption = "ST3 with ST1 annotations (key columns, first 5 rows)")
+```
+
+---
+
+# 3. RSEM raw-count matrix: load and align
+
+The counts file's header line has one fewer field than the data rows (an
+unnamed leading row-index column was written out), so the header and body are
+read separately and re-aligned.
+
+> Loading the full matrix (~58,900 genes x 1,659 samples) needs roughly
+> 2-3 GB of RAM.
+
+```{r load-counts, cache=TRUE}
+if (!requireNamespace("data.table", quietly = TRUE))
+  install.packages("data.table")
+library(data.table)
+
+counts_path <- resolve_path(
+  file.path(data_dir, "GSE153960_Gene_counts_matrix_RSEM_Prudencio_et_al_2020.txt"))
+
+# header: "EnsemblID" + 1659 sample names
+hdr <- scan(counts_path, what = character(), nlines = 1, sep = "\t",
+            quote = "", quiet = TRUE)
+# body: col1 = row index, col2 = EnsemblID, col3.. = sample counts
+raw <- as.data.frame(fread(counts_path, sep = "\t", header = FALSE,
+                           skip = 1L, showProgress = FALSE))
+
+counts <- raw[, -1, drop = FALSE]        # drop the leading row-index column
+rownames(counts) <- counts[[1]]          # first remaining column = EnsemblID
+counts[[1]] <- NULL                      # remove it as a data column
+colnames(counts) <- hdr[-1]              # 1659 sample names
+rm(raw)
+
+cat("Counts matrix:", nrow(counts), "genes x", ncol(counts), "samples\n")
+counts[1:5, 1:4]
+```
+
+Counts columns are named `CGND-HRA-xxxxx` (some carry an extra `-N` replicate
+suffix). The base CGND ID is extracted and used to check overlap with both
+metadata tables.
+
+```{r align-counts}
+counts_samples <- colnames(counts)
+counts_cgnd    <- sub("^(CGND-[A-Za-z]+-[0-9]+).*$", "\\1", counts_samples)
+
+align <- data.frame(
+  counts_column        = counts_samples,
+  cgnd_id              = counts_cgnd,
+  in_GEO_series_matrix = counts_cgnd %in% geo_meta$sample_id,
+  in_ST3_RNAseq        = counts_cgnd %in% st3_annot$rna_id,
+  stringsAsFactors     = FALSE
+)
+
+# flag the metadata tables with counts-matrix availability
+geo_meta$in_counts_matrix  <- geo_meta$sample_id %in% counts_cgnd
+st3_annot$in_counts_matrix <- st3_annot$rna_id   %in% counts_cgnd
+
+cat("Counts samples present in GEO series matrix:",
+    sum(align$in_GEO_series_matrix), "/", nrow(align), "\n")
+cat("Counts samples present in ST3 RNAseq table :",
+    sum(align$in_ST3_RNAseq),        "/", nrow(align), "\n")
+cat("ST3 samples that have a counts column      :",
+    sum(st3_annot$in_counts_matrix), "/", nrow(st3_annot), "\n")
+```
+
+---
+
+# 4. Save outputs
+
+The two metadata tables are written to CSV. All four key objects
+(`geo_meta`, `st3_annot`, `counts`, `align`) are also saved together as a
+single `.Rdata` file so future sessions can reload the full workspace
+instantly (set `use_cache: TRUE` in the YAML params).
+
+```{r save-outputs}
+# --- CSV exports (human-readable) ---
+f_geo   <- file.path(out_dir, "GSE153960_GEO_metadata_combined.csv")
+f_st3   <- file.path(out_dir, "NYGC_ST3_RNAseq_with_ST1_annotations.csv")
+
+write.csv(geo_meta,  f_geo, row.names = FALSE)  #merge of platform info from GPL16791+GPL24676
+write.csv(st3_annot, f_st3, row.names = FALSE)  #merge of patient metadata from ST3+ST1
+cat("CSV written:\n ", f_geo, "\n ", f_st3, "\n")
+
+# --- Rdata checkpoint (fast reload) ---
+# Saves: geo_meta, st3_annot, counts, align
+# To reload: load("GSE153960_workspace.Rdata")  — or set use_cache: TRUE above
+rdata_path <- file.path(out_dir, "GSE153960_workspace.Rdata")
+save(geo_meta, st3_annot, counts, align, counts_cgnd, align, file = rdata_path)
+cat("\nRdata checkpoint saved:", rdata_path, "\n")
+cat(sprintf(
+  "Objects saved:\n  geo_meta  : %d x %d\n  st3_annot : %d x %d\n  counts    : %d x %d\n  align     : %d x %d\n",
+  nrow(geo_meta),  ncol(geo_meta),
+  nrow(st3_annot), ncol(st3_annot),
+  nrow(counts),    ncol(counts),
+  nrow(align),     ncol(align)
+))
+```
+
+---
+
+# 5. PCA — batch-effect check by sequencing platform
+
+We use the samples that appear in **both** `geo_meta` and `counts`, log-CPM
+normalise (library-size scaling + log1p), select the top 2,000 most variable
+genes, and run `prcomp`. Points are coloured by `geo_meta$platform`
+(GPL16791 vs GPL24676). A strong separation along PC1 or PC2 would indicate
+a sequencing-batch effect that needs to be corrected before joint analysis.
+
+```{r pca-platform, fig.width=7, fig.height=5}
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(ggrepel)
+})
+
+# ── Step 1: restrict to samples present in counts ────────────────────────────
+geo_in <- geo_meta[geo_meta$in_counts_matrix & !is.na(geo_meta$sample_id), ]
+
+# Map geo sample_id -> column index in counts (use first hit if duplicated)
+m_idx <- match(geo_in$sample_id, counts_cgnd)
+m_idx <- m_idx[!is.na(m_idx)]
+geo_in <- geo_in[!is.na(match(geo_in$sample_id, counts_cgnd)), ]
+
+counts_sub <- counts[, m_idx, drop = FALSE]
+colnames(counts_sub) <- geo_in$sample_id   # rename to base CGND id
+
+cat(sprintf("PCA input: %d genes x %d samples\n",
+            nrow(counts_sub), ncol(counts_sub)))
+
+# ── Step 2: log-CPM normalise ────────────────────────────────────────────────
+# Convert to numeric matrix (counts may still be data.frame after fread)
+mat <- as.matrix(counts_sub)
+storage.mode(mat) <- "double"
+
+lib_size <- colSums(mat)
+cpm_mat  <- sweep(mat, 2, lib_size, "/") * 1e6
+log_cpm  <- log1p(cpm_mat)
+
+# ── Step 3: top 2,000 most variable genes ────────────────────────────────────
+gene_var  <- apply(log_cpm, 1, var)
+top_idx   <- order(gene_var, decreasing = TRUE)[seq_len(min(2000, nrow(log_cpm)))]
+mat_pca   <- t(log_cpm[top_idx, ])   # samples x genes
+
+cat(sprintf("Using %d top-variable genes for PCA.\n", ncol(mat_pca)))
+
+# ── Step 4: PCA ──────────────────────────────────────────────────────────────
+pca_res <- prcomp(mat_pca, center = TRUE, scale. = FALSE)
+
+pct_var <- round(100 * pca_res$sdev^2 / sum(pca_res$sdev^2), 1)
+cat(sprintf("Variance explained: PC1 = %s%%, PC2 = %s%%\n",
+            pct_var[1], pct_var[2]))
+
+# ── Step 5: attach metadata & plot ───────────────────────────────────────────
+pca_df             <- as.data.frame(pca_res$x[, 1:2])
+colnames(pca_df)   <- c("PC1", "PC2")
+pca_df$sample_id   <- rownames(pca_df)
+
+pca_df <- merge(
+  pca_df,
+  geo_in[, c("sample_id", "platform", "group","sample_source")],
+  by = "sample_id", all.x = TRUE
+)
+
+p_pca1 <- ggplot(pca_df, aes(PC1, PC2, color = platform)) +
+  geom_point(size = 2, alpha = 0.75) +
+  xlab(paste0("PC1: ", pct_var[1], "% variance")) +
+  ylab(paste0("PC2: ", pct_var[2], "% variance")) +
+  ggtitle("GSE153960 — PCA batch check by sequencing platform",
+          subtitle = "GPL16791 (Illumina HiSeq) vs GPL24676 (Illumina NovaSeq)") +
+  scale_color_brewer(palette = "Set1", name = "Platform") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "right")
+
+print(p_pca1)
+
+ggsave(
+  file.path(out_dir, "GSE153960_PCA_platform_batch.tiff"),
+  plot   = p_pca1,
+  width  = 7,
+  height = 5,
+  dpi    = 300
+)
+cat("PCA plot saved to:", file.path(out_dir, "GSE153960_PCA_platform_batch.tiff"), "\n")
+
+## PCA coloured by sample types (for comparison)
+p_pca2 <- ggplot(pca_df, aes(PC1, PC2, color = sample_source)) +
+  geom_point(size = 2, alpha = 0.75) +
+  xlab(paste0("PC1: ", pct_var[1], "% variance")) +
+  ylab(paste0("PC2: ", pct_var[2], "% variance")) +
+  ggtitle("GSE153960 — PCA batch check by sequencing platform",
+          subtitle = "GPL16791 (Illumina HiSeq) vs GPL24676 (Illumina NovaSeq)") +
+  scale_color_brewer(palette = "Set1", name = "Platform") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "right")
+
+print(p_pca2)
+
+ggsave(
+  file.path(out_dir, "GSE153960_PCA_platform_sample.tiff"),
+  plot   = p_pca2,
+  width  = 7,
+  height = 5,
+  dpi    = 300
+)
+
+## PCA coloured by disease group (for comparison)
+p_pca_grp <- ggplot(pca_df, aes(PC1, PC2, color = group, shape = platform)) +
+  geom_point(size = 2, alpha = 0.75) +
+  xlab(paste0("PC1: ", pct_var[1], "% variance")) +
+  ylab(paste0("PC2: ", pct_var[2], "% variance")) +
+  ggtitle("GSE153960 — PCA: disease group & platform",
+          subtitle = "Shape = platform; Color = disease group") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "right")
+
+print(p_pca_grp)
+
+ggsave(
+  file.path(out_dir, "GSE153960_PCA_group_platform.tiff"),
+  plot   = p_pca_grp,
+  width  = 7,
+  height = 5,
+  dpi    = 300
+)
+cat("PCA (group + platform) plot saved.\n")
+```
+
+**Interpretation guide:**
+
+- If samples cluster **primarily by platform** (PC1/PC2 separates the two
+  colours), a batch correction step (e.g. `ComBat-seq` or `limma::removeBatchEffect`)
+  is recommended before differential expression.
+- If samples mix freely between platforms and cluster instead by disease group,
+  the two platforms are compatible for direct joint analysis.
+
+---
+
+# 6. Session info
+
+```{r session-info}
+sessionInfo()
+```

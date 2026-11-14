@@ -1,0 +1,274 @@
+---
+title: "5. TF activity -- CollecTRI ULM, regulon ORA, PROGENy"
+subtitle: "`r params$cohort`"
+date: "`r Sys.Date()`"
+params:
+  cohort: "GSE153960"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+```{r init}
+source("R/packages.R"); source("R/config.R"); source("R/io.R"); source("R/de.R")
+source("R/scoring.R"); source("R/survival.R"); source("R/tf.R"); source(file.path(DIR_ROOT_R, "figures.R"))
+set.seed(SEED)
+COHORT <- params$cohort
+OUT    <- out_dir(COHORT, "tf")
+PLOTS  <- file.path(OUT, "plots"); dir.create(PLOTS, showWarnings = FALSE)
+pkg_report(); config_report()
+check_inputs(c(cohort_export = cohort_cfg(COHORT)$rdata, de_stage = stage_file(COHORT, "de"),
+               signature_from_discovery = stage_file(SIGNATURE_FROM, "de")))
+cat("decoupleR", as.character(utils::packageVersion("decoupleR")),
+    "| OmnipathR", as.character(utils::packageVersion("OmnipathR")),
+    "-- CollecTRI / PROGENy are live resources; record the run date.\n")
+```
+
+**Q1 -- ULM activity.** Per-sample CollecTRI ULM on the **uncorrected** per-region VST; a limma
+contrast `activity ~ disease + sex [+ platform]` (constant terms dropped) gives ALS-vs-control
+differential activity, FDR across TFs. **Q2 -- regulon ORA** of four query sets: (A) the analysis
+signature, (B) the measured matrisome, (C) each region's own DEGs, (D) all expressed genes (null).
+The **gated** correction restricts each ORA to a region's ULM-significant TFs and recomputes BH
+within that set -- a focused selection heuristic, **not** controlled FDR.
+
+# 1. Per-region expression
+
+```{r prep}
+dat <- load_cohort(COHORT)
+clinical <- build_clinical(dat)
+counts <- do.call(cbind, lapply(dat, `[[`, "counts"))[, clinical$Sample]
+RG <- c(Cer = "cervical", Lum = "lumbar")
+region_data <- lapply(RG, function(r) tf_prep_region(counts, clinical, r))
+for (r in names(region_data)) cat(sprintf("%s: %d genes x %d samples\n", r,
+                                          nrow(region_data[[r]]$expr_vst), ncol(region_data[[r]]$expr_vst)))
+DE <- load_stage(COHORT, "de")
+sig_set <- load_signature()$Gene
+```
+
+# 2. ULM differential activity + regulon ORA
+
+```{r ulm-ora}
+net <- cached(file.path(OUT, "collectri_net.Rdata"), key = list(resource = "CollecTRI", split = FALSE,
+              date = format(Sys.Date(), "%Y-%m")),
+              expr = decoupleR::get_collectri(organism = "human", split_complexes = FALSE))
+cat(sprintf("CollecTRI: %d edges, %d TFs\n", nrow(net), length(unique(net$source))))
+
+ulm_act <- cached(file.path(OUT, "cache_ulm_activity.Rdata"),
+                  key  = list(expr = lapply(region_data, `[[`, "expr_vst"), net = net),
+                  expr = lapply(region_data, run_ulm_region, net = net))
+for (r in names(ulm_act))   # per-sample TF activity (TF x sample), reusable without re-running ULM
+  write_csv_safe(data.frame(TF = rownames(ulm_act[[r]]), ulm_act[[r]], check.names = FALSE),
+                 file.path(OUT, sprintf("ULM_activity_per_sample_%s.csv", RG[[r]])))
+ulm_diff <- do.call(rbind, lapply(names(ulm_act), function(r) {
+  x <- activity_contrast(ulm_act[[r]], region_data[[r]]$disease_info)
+  data.frame(region = r, TF = x$feature, delta_activity = x$delta, t = x$t, p = x$p, FDR = x$FDR)
+}))
+ulm_diff <- ulm_diff[order(ulm_diff$region, ulm_diff$p), ]
+write_csv_safe(ulm_diff, file.path(OUT, "directCollecTRI_ULM_limma_ALSvsControl.csv"))
+cat(sprintf("ULM: %d TF x region tests, %d with FDR<%.2g\n", nrow(ulm_diff), sum(ulm_diff$FDR < TF_ULM_FDR), TF_ULM_FDR))
+
+universe <- unique(net$target)
+matri <- DE$matrisome
+measured <- unique(toupper(unlist(lapply(region_data, function(x) rownames(x$expr_vst)))))
+matri_all <- intersect(unique(toupper(matri$Gene_Symbol)), measured)
+ora_A <- run_regulon_ora(sig_set, "matrisome_DEG", net)
+ora_B <- run_regulon_ora(matri_all,    "matrisome_all", net)
+ora_C <- do.call(rbind, lapply(names(RG), function(r) {
+  o <- run_regulon_ora(toupper(sig_genes(DE$de[[tools::toTitleCase(RG[[r]])]]$res)), paste0("all_DEG_", r), net)
+  if (is.null(o)) return(NULL); o$region <- r; o }))
+ora_D <- run_regulon_ora(measured, "all_expressed", net)
+ora_all <- dplyr::bind_rows(ora_A, ora_B, ora_C, ora_D)
+write_csv_safe(ora_all, file.path(OUT, "directCollecTRI_ORA_four_queries.csv"))
+
+gated <- dplyr::bind_rows(gate_ora(ora_A, "matrisome_DEG", ulm_diff), gate_ora(ora_B, "matrisome_all", ulm_diff),
+                          gate_ora(ora_C, "all_DEG_perRegion", ulm_diff), gate_ora(ora_D, "all_expressed", ulm_diff))
+write_csv_safe(gated, file.path(OUT, "directCollecTRI_ORA_gated_byULM.csv"))
+int_full <- gated[gated$FDR_gated < TF_ORA_FDR, c("region", "TF", "ORA_query", "p_value", "FDR_allTF", "FDR_gated")]
+int_full <- int_full[order(int_full$ORA_query, int_full$region, int_full$TF), ]
+write_csv_safe(int_full, file.path(OUT, "directCollecTRI_intersection_by_region.csv"))
+int_both <- do.call(rbind, lapply(split(int_full, list(int_full$ORA_query, int_full$TF), drop = TRUE), function(x)
+  if (length(unique(x$region)) >= 2) data.frame(ORA_query = x$ORA_query[1], TF = x$TF[1],
+                                                regions = paste(sort(unique(x$region)), collapse = " + "))))
+write_csv_safe(if (is.null(int_both)) data.frame() else int_both,
+               file.path(OUT, "directCollecTRI_intersection_BOTHregions.csv"))
+print(int_both)
+```
+
+```{r ulm-plots, fig.width=10, fig.height=5}
+top <- do.call(rbind, lapply(split(ulm_diff[ulm_diff$FDR < TF_ULM_FDR, ], ulm_diff$region[ulm_diff$FDR < TF_ULM_FDR]),
+                             function(x) utils::head(x, 8)))
+p <- ggplot(ulm_diff, aes(delta_activity, -log10(p), colour = FDR < TF_ULM_FDR)) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", colour = "grey60") +
+  geom_point(alpha = 0.7, size = 1.6) +
+  scale_colour_manual(values = c(`TRUE` = "#E64B35", `FALSE` = "grey70"),
+                      labels = c(`TRUE` = sprintf("FDR<%.2g", TF_ULM_FDR), `FALSE` = "n.s."), name = NULL) +
+  ggrepel::geom_text_repel(data = top, aes(label = TF), size = 2.8, show.legend = FALSE) +
+  facet_wrap(~ region, scales = "free") +
+  labs(title = sprintf("%s - CollecTRI ULM differential activity", COHORT),
+       x = "delta activity (ALS - Control)", y = "-log10(p)") + theme_bw(base_size = 12)
+print(p); save_fig(p, file.path(PLOTS, "directCollecTRI_ULM_volcano.tiff"), 10, 5)
+## The four regulon-ORA query sets (Q2) -- what each ORA is run on:
+##   Q2-A matrisome_DEG      = the matrisome-DEG signature (concordant cervical + lumbar, discovery)
+##   Q2-B matrisome_all      = every measured matrisome gene (is any enrichment matrisome-wide?)
+##   Q2-C all_DEG_perRegion  = each region's OWN DEGs, all genes (region-specific ORA)
+##   Q2-D all_expressed      = every expressed gene -- null / background reference
+## One colour per query so the plots are told apart at a glance; n.s. stays grey.
+ORA_COL <- c(matrisome_DEG = "#E64B35", matrisome_all = "#3C5488",
+             all_DEG_perRegion = "#00A087", all_expressed = "#F39B7F")
+ORA_LAB <- c(matrisome_DEG     = sprintf("Q2-A: matrisome DEG (%d-gene signature)", length(sig_set)),
+             matrisome_all     = "Q2-B: whole matrisome",
+             all_DEG_perRegion = "Q2-C: per-region DEGs",
+             all_expressed     = "Q2-D: all expressed (null reference)")
+for (q in unique(gated$ORA_query)) {
+  d <- gated[gated$ORA_query == q, ]
+  d <- do.call(rbind, lapply(split(d, d$region), function(x) utils::head(x[order(x$FDR_gated), ], 10)))
+  d$lab <- factor(paste(d$region, d$TF, sep = "__"), levels = rev(unique(paste(d$region, d$TF, sep = "__"))))
+  p <- ggplot(d, aes(lab, -log10(FDR_gated), fill = FDR_gated < TF_ORA_FDR)) + geom_col() + coord_flip() +
+    geom_hline(yintercept = -log10(TF_ORA_FDR), linetype = "dashed", colour = "grey50") +
+    scale_x_discrete(labels = function(x) sub("^.*__", "", x)) +
+    scale_fill_manual(values = c(`TRUE` = unname(ORA_COL[q] %||% "#4DBBD5"), `FALSE` = "grey70"), name = NULL,
+                      labels = c(`TRUE` = sprintf("gated FDR < %.2g", TF_ORA_FDR), `FALSE` = "n.s.")) +
+    facet_wrap(~ region, scales = "free_y") +
+    labs(title = sprintf("%s - regulon ORA, %s", COHORT, ORA_LAB[[q]]),
+         subtitle = "gated: ORA among each region's ULM-active TFs (BH within region); dashed = threshold",
+         x = NULL, y = "-log10(gated FDR)") +
+    theme_bw(base_size = 12)
+  save_fig(p, file.path(PLOTS, sprintf("directCollecTRI_ORA_barplot_%s.tiff", q)), 9, 6)
+}
+
+## Differentially active (ULM) vs regulon-enriched (ORA), one plot per Q2 query (as in the old
+## E notebook sec.1.3 (3a-3d)). Axes = raw ULM and ORA -log10(p); coloured points (query colour)
+## = the focused / gated ULM x ORA hits (int_full); grey = not a hit.
+ORA_OBJ <- list(matrisome_DEG = ora_A, matrisome_all = ora_B, all_DEG_perRegion = ora_C, all_expressed = ora_D)
+for (q in names(ORA_OBJ)) {
+  o <- ORA_OBJ[[q]]
+  if (is.null(o) || !nrow(o)) { cat(sprintf("ULM x ORA (%s): no ORA results - skipped\n", ORA_LAB[[q]])); next }
+  osel <- data.frame(TF = o$source, ora_p = o$p_value, stringsAsFactors = FALSE)
+  if ("region" %in% names(o)) osel$region <- o$region                       # Q2-C is region-specific
+  integ <- merge(ulm_diff, osel, by = intersect(c("TF", "region"), names(osel)))
+  integ$hit <- paste(integ$region, integ$TF) %in% with(int_full[int_full$ORA_query == q, ], paste(region, TF))
+  p <- ggplot(integ, aes(-log10(p), -log10(ora_p))) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", colour = "grey70") +
+    geom_vline(xintercept = -log10(0.05), linetype = "dashed", colour = "grey70") +
+    geom_point(aes(colour = hit), alpha = 0.75, size = 1.8) +
+    scale_colour_manual(values = c(`TRUE` = unname(ORA_COL[q]), `FALSE` = "grey70"),
+                        labels = c(`TRUE` = "focused ULM∩ORA hit", `FALSE` = "not a hit"), name = NULL) +
+    ggrepel::geom_text_repel(data = integ[integ$hit, ], aes(label = TF), size = 3, max.overlaps = 30, show.legend = FALSE) +
+    facet_wrap(~ region, scales = "free") +
+    labs(title = sprintf("%s - ULM vs regulon ORA, %s", COHORT, ORA_LAB[[q]]),
+         subtitle = "Coloured = focused / gated hit (ORA corrected within the region's ULM-active TFs)",
+         x = "ULM -log10(p) (differential activity)", y = "ORA -log10(p) (regulon enrichment)") +
+    theme_bw(base_size = 12) + theme(legend.position = "bottom", plot.title.position = "plot")
+  if (q == "matrisome_DEG") print(p)
+  save_fig(p, file.path(PLOTS, sprintf("directCollecTRI_ULM_vs_ORA_%s.tiff", q)), 10, 5.5)
+}
+```
+
+# 3. TF activity -> disease duration
+
+Per query, the gated ULM x ORA hit TFs; Spearman + adjusted Cox per region (HR per 1 SD activity).
+
+```{r tf-survival, fig.width=8, fig.height=6}
+qmap <- c(`Q2-A_matrisome_DEG` = "matrisome_DEG", `Q2-B_matrisome_all` = "matrisome_all",
+          `Q2-C_all_DEG` = "all_DEG_perRegion", `Q2-D_all_expressed` = "all_expressed")
+surv_by_query <- list()
+for (qn in names(qmap)) {
+  hits <- unique(int_full$TF[int_full$ORA_query == qmap[[qn]]])
+  if (!length(hits)) { cat(qn, ": no hits\n"); next }
+  res <- do.call(rbind, lapply(hits, function(tf) do.call(rbind, lapply(names(ulm_act), function(r)
+    tf_surv_one(ulm_act[[r]], region_data[[r]]$disease_info, tf, r)))))
+  if (is.null(res)) next
+  res <- do.call(rbind, lapply(split(res, res$region), function(x) {
+    x$cor_FDR <- stats::p.adjust(x$cor_p, "BH"); x$cox_FDR <- stats::p.adjust(x$cox_p, "BH"); x[order(x$cox_p), ] }))
+  surv_by_query[[qn]] <- res
+  write_csv_safe(res, file.path(OUT, sprintf("TFactivity_survival_%s.csv", qn)))
+}
+fdat <- do.call(rbind, lapply(TF_FOREST, function(tf) do.call(rbind, lapply(names(ulm_act), function(r)
+  tf_surv_one(ulm_act[[r]], region_data[[r]]$disease_info, tf, r)))))
+if (!is.null(fdat) && nrow(fdat)) {
+  fdat$region <- RG[fdat$region]
+  write_csv_safe(fdat, file.path(OUT, "directCollecTRI_survival_selectedTFs_perRegion.csv"))
+  ## proportional-hazards check (cox.zph, unadjusted diagnostic; PH_ALPHA): print + mark with a dagger
+  fdat$PH_flag <- (fdat$PH_activity_p < PH_ALPHA) %in% TRUE | (fdat$PH_global_p < PH_ALPHA) %in% TRUE
+  print(fdat[, c("TF", "region", "n_cox", "cox_HR", "cox_p", "PH_activity_p", "PH_global_p", "PH_flag")], row.names = FALSE)
+  cat(sprintf("Forest TF Cox models: %d of %d flagged for PH (activity term p < %.2f: %d; global p < %.2f: %d)\n",
+              sum(fdat$PH_flag), nrow(fdat), PH_ALPHA, sum(fdat$PH_activity_p < PH_ALPHA, na.rm = TRUE),
+              PH_ALPHA, sum(fdat$PH_global_p < PH_ALPHA, na.rm = TRUE)))
+  ## compact forest in the per-gene-Cox style (stage 4.1): regions stacked, TF names only,
+  ## "HR (95% CI), p" in the region colour, * = p < 0.05. Knobs: TFF_BASE, TFF_W, TFF_H (inches).
+  TFF_BASE <- 12; TFF_W <- 6; TFF_H <- 4; TFF_XPAD <- 1.85   # TFF_XPAD: right edge = largest upper CI x this
+  f <- fdat[!is.na(fdat$cox_HR), ]
+  f$hr_text <- sprintf("%.2f (%.2f–%.2f), p=%s%s%s",f$cox_HR, f$cox_HR_low, f$cox_HR_high,
+                       formatC(f$cox_p, format = "g", digits = 2), ifelse(f$cox_p < 0.05, " *", ""),
+                       ifelse(f$PH_flag, " †", ""))   # † = cox.zph p < PH_ALPHA (activity term or global)
+  f$lab <- factor(paste(f$region, f$TF, sep = "__"),
+                  levels = rev(paste(rep(unique(f$region), each = length(TF_FOREST)), TF_FOREST, sep = "__")))
+  f$lab <- droplevels(f$lab)
+  xmx <- max(f$cox_HR_high); xmn <- min(f$cox_HR_low)
+  p <- ggplot(f, aes(cox_HR, lab, colour = region)) +
+    geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+    geom_errorbar(aes(xmin = cox_HR_low, xmax = cox_HR_high), width = 0.25, linewidth = 0.7, orientation = "y") +
+    geom_point(size = 2.2) +
+    geom_text(aes(x = xmx * 1.05, label = hr_text), hjust = 0, size = 2.9, show.legend = FALSE) +
+    scale_x_log10(limits = c(xmn * 0.95, xmx * TFF_XPAD), expand = expansion(mult = c(0.02, 0))) +   # TFF_XPAD = room for the HR text
+    scale_y_discrete(labels = function(v) sub("^.*__", "", v)) +
+    scale_colour_manual(values = c(cervical = "#1f78b4", lumbar = "#33a02c")) +
+    facet_wrap(~ region, scales = "free_y", ncol = 1) +
+    labs(title = sprintf("%s TF activity → disease duration (Cox)", COHORT),
+         subtitle = paste0("HR per 1 SD ULM activity; adj. age at onset + onset site\n+ sex (+ platform); * = p < 0.05",
+                          if (any(f$PH_flag)) "; † = PH assumption flagged" else ""),
+         x = "Hazard ratio (95% CI, log scale)", y = NULL) +
+    theme_bw(base_size = TFF_BASE) + theme(legend.position = "none", plot.title.position = "plot")
+  print(p); save_fig(p, file.path(PLOTS, "directCollecTRI_survival_forest_selectedTFs.tiff"), TFF_W, TFF_H)
+}
+```
+
+# 4. PROGENy
+
+```{r progeny, fig.width=8, fig.height=5}
+prog_net <- cached(file.path(OUT, "progeny_net.Rdata"), key = list(resource = "PROGENy", top = 500,
+                   date = format(Sys.Date(), "%Y-%m")),
+                   expr = decoupleR::get_progeny(organism = "human", top = 500))
+prog_act <- cached(file.path(OUT, "cache_progeny_activity.Rdata"),
+                   key  = list(expr = lapply(region_data, `[[`, "expr_vst"), net = prog_net),
+                   expr = lapply(region_data, function(rd) acts_to_matrix(
+                     decoupleR::run_mlm(mat = rd$expr_vst, net = prog_net, .source = "source",
+                                        .target = "target", .mor = "weight", minsize = 5), "mlm")))
+prog_diff <- do.call(rbind, lapply(names(region_data), function(r) {
+  write_csv_safe(data.frame(pathway = rownames(prog_act[[r]]), prog_act[[r]], check.names = FALSE),
+                 file.path(OUT, sprintf("PROGENy_activity_per_sample_%s.csv", RG[[r]])))
+  x <- activity_contrast(prog_act[[r]], region_data[[r]]$disease_info)
+  data.frame(region = r, pathway = x$feature, delta = x$delta, t = x$t, p = x$p, FDR = x$FDR)
+}))
+prog_diff <- prog_diff[order(prog_diff$region, prog_diff$p), ]
+write_csv_safe(prog_diff, file.path(OUT, "PROGENy_ALSvsControl.csv"))
+p <- ggplot(prog_diff, aes(stats::reorder(pathway, delta), delta, fill = FDR < 0.1)) + geom_col() + coord_flip() +
+  facet_wrap(~ region) + scale_fill_manual(values = c(`TRUE` = "#E64B35", `FALSE` = "grey70"), name = "FDR<0.1") +
+  labs(title = sprintf("%s - PROGENy pathway activity", COHORT), x = NULL, y = "delta activity") + theme_bw(base_size = 12)
+print(p); save_fig(p, file.path(PLOTS, "PROGENy_ALSvsControl.tiff"), 8, 5)
+```
+
+# 5. TF -> signature-target networks
+
+```{r networks, fig.width=7, fig.height=6}
+for (tf in intersect(TF_NETWORK, unique(net$source))) {
+  p <- build_tf_net(tf, net, toupper(sig_set))
+  save_fig(p, file.path(PLOTS, sprintf("TF_regulon_network_%s.tiff", tf)), 7, 6)
+}
+print(p)
+```
+
+# 6. Export
+
+```{r export}
+saveRDS(list(cohort = COHORT, ulm_diff = ulm_diff, ulm_activity = ulm_act, ora = ora_all, gated = gated,
+             int_full = int_full, survival = surv_by_query, progeny = prog_diff, progeny_activity = prog_act),
+        file.path(OUT, "tf_stage.rds"))
+sessionInfo()
+```

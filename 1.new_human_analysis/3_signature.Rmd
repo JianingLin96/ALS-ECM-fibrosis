@@ -1,0 +1,469 @@
+---
+title: "3. Signature scoring -- ALS vs control distinction, phenotype, disease-duration association"
+subtitle: "`r params$cohort`"
+date: "`r Sys.Date()`"
+params:
+  cohort: "GSE272626"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+```{r init}
+source("R/packages.R"); source("R/config.R"); source("R/io.R"); source("R/de.R")
+source("R/scoring.R"); source("R/survival.R"); source(file.path(DIR_ROOT_R, "figures.R"))
+set.seed(SEED)
+
+COHORT <- params$cohort
+CFG    <- cohort_cfg(COHORT)
+OUT    <- out_dir(COHORT, "signature")
+PLOTS  <- file.path(OUT, "plots"); dir.create(PLOTS, showWarnings = FALSE)
+pkg_report(); config_report()
+REGIONS_LC <- unname(REGIONS)
+check_inputs(c(cohort_export = CFG$rdata,
+               signature_from_discovery = stage_file(SIGNATURE_FROM, "de")))
+```
+
+Slow step: VST + limma (`normalized_data.Rdata`, cached; also reused by stages 4-5). Output
+`signature_stage.rds` feeds stage 6.
+
+The **analysis signature** is the discovery cohort's (`SIGNATURE_FROM = "`r SIGNATURE_FROM`"`)
+concordant matrisome set, applied unchanged here. Three signatures are scored -- all genes, the
+core-matrisome subset and the matrisome-associated subset -- by eight methods.
+
+> **Adjusted-descriptive, not a deployable classifier.** The ALS-vs-control and phenotype scores
+> use a `limma::removeBatchEffect(platform, Sex, design = ~Group)` matrix fitted on the whole
+> labelled cohort. All tissue is postmortem, so the AUCs describe how well the score
+> **distinguishes** end-stage ALS from control tissue -- not diagnostic accuracy. The Cox / AFT
+> models use the **uncorrected** VST with covariates in-formula.
+>
+> **Disease-duration sections** describe a cross-sectional association between terminal
+> (postmortem) tissue and fully observed disease duration (every donor is an event), not
+> survival prediction or prospective prognosis.
+
+# 1. Cohort
+
+```{r cohort}
+dat <- load_cohort(COHORT)
+clinical <- build_clinical(dat)
+counts <- do.call(cbind, lapply(dat, `[[`, "counts"))[, clinical$Sample]
+stopifnot(identical(colnames(counts), clinical$Sample))
+print(table(clinical$Group, clinical$Region))
+cat("\nOnset site x region (ALS):\n")
+print(table(clinical$Onset_site[clinical$Group == "ALS"], clinical$Region[clinical$Group == "ALS"], useNA = "ifany"))
+comp <- clinical_completeness(clinical)
+print(comp, row.names = FALSE)
+write_csv_safe(comp, file.path(OUT, "clinical_completeness.csv"))
+design_tbl <- data.frame(Region = REGIONS_LC,
+                         n_ALS = sapply(REGIONS_LC, function(r) sum(clinical$Region == r & clinical$Group == "ALS")),
+                         n_CTL = sapply(REGIONS_LC, function(r) sum(clinical$Region == r & clinical$Group == "CTL")))
+write_csv_safe(design_tbl, file.path(OUT, "test_design_sample_counts.csv"))
+```
+
+# 2. Normalisation (VST + limma)
+
+```{r normalise}
+norm <- get_normalised(COHORT, clinical, counts)
+vst_mat <- norm$vst; limma_mat <- norm$limma
+cat(sprintf("VST %d x %d | limma %d x %d\n", nrow(vst_mat), ncol(vst_mat), nrow(limma_mat), ncol(limma_mat)))
+```
+
+# 3. Signatures
+
+```{r signatures}
+sig_tab <- load_signature()
+S <- build_signatures(sig_tab, rownames(limma_mat))
+print(table(S$annotated$division, S$annotated$direction))
+sig_sizes <- vapply(S$signatures, length, integer(1)); print(sig_sizes)
+sig_names <- names(S$signatures)
+```
+
+# 4. Per-sample scores (limma matrix)
+
+```{r scores, fig.width=10, fig.height=4.5}
+SC <- score_all(limma_mat, S)
+write_csv_safe(SC$var_explained, file.path(OUT, "eigengene_variance_explained.csv"))
+write_csv_safe(SC$singscore, file.path(OUT, "singscore_up_down_total.csv"))
+scores_long <- dplyr::left_join(SC$long, clinical, by = "Sample")
+write_csv_safe(scores_long, file.path(OUT, "signature_scores_long.csv"))
+methods <- SCORE_METHODS[SCORE_METHODS %in% unique(scores_long$method)]
+
+ss <- dplyr::left_join(SC$singscore, clinical[, c("Sample", "Group", "Region")], by = "Sample")
+ss$Group <- factor(ss$Group, levels = c("CTL", "ALS")); ss$signature <- factor(ss$signature, levels = sig_names)
+p1 <- ggplot(ss, aes(UpScore, DownScore, colour = Group)) + geom_point(size = 1.6, alpha = 0.75) +
+  facet_wrap(~ signature, scales = "free") + scale_colour_manual(values = PAL_GROUP) +
+  labs(title = sprintf("%s - singscore up-arm vs down-arm", COHORT)) + theme_bw(base_size = 12)
+print(p1); save_fig(p1, file.path(PLOTS, "singscore_up_vs_down_scatter.tiff"), width = 10, height = 4)
+arms <- tidyr::pivot_longer(ss, c(UpScore, DownScore), names_to = "arm", values_to = "score")
+arms$arm <- factor(sub("Score", "", arms$arm), levels = c("Up", "Down"))
+p2 <- ggplot(arms, aes(arm, score, fill = Group)) + geom_boxplot(outlier.shape = NA, alpha = 0.75) +
+  facet_wrap(~ signature, scales = "free_y") + scale_fill_manual(values = PAL_GROUP) +
+  labs(title = sprintf("%s - singscore arms by group", COHORT), x = NULL) + theme_bw(base_size = 12)
+print(p2); save_fig(p2, file.path(PLOTS, "singscore_up_down_arms_by_group.tiff"), width = 10, height = 4)
+```
+
+# 5. Distinguishing performance: ALS vs CTL per region
+
+```{r diagnostic, fig.width=8, fig.height=9}
+diag_res <- list()
+for (rg in REGIONS_LC) for (sg in sig_names) for (m in methods)
+  diag_res[[paste(rg, sg, m, sep = "__")]] <- analyze_diagnostic(scores_long, rg, sg, m)
+diag_summary <- results_to_df(diag_res)
+diag_summary <- add_fdr(diag_summary, "wilcox_p", "wilcox_FDR")   # BH within region
+diag_summary <- diag_summary[order(diag_summary$region, -diag_summary$AUC), ]
+write_csv_safe(diag_summary, file.path(OUT, "diagnostic_summary.csv"))
+print(utils::head(diag_summary, 20), row.names = FALSE)
+
+n5 <- scores_long[scores_long$method == "ssGSEA" & scores_long$signature == "all_genes" & !is.na(scores_long$score), ]
+n5 <- as.data.frame.matrix(table(n5$Region, n5$Group)); n5$Region <- rownames(n5)
+write_csv_safe(data.frame(Region = n5$Region, n_ALS = n5$ALS, n_CTL = n5$CTL, n_total = n5$ALS + n5$CTL),
+               file.path(OUT, "n_samples_section5_diagnostic.csv"))
+
+for (m in methods) {
+  d <- scores_long[scores_long$method == m & scores_long$Group %in% c("ALS", "CTL"), ]
+  p <- ggplot(d, aes(Group, score, fill = Group)) + geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    geom_jitter(width = 0.18, size = 1.1, alpha = 0.6) + facet_grid(signature ~ Region, scales = "free_y") +
+    ggpubr::stat_compare_means(method = "wilcox.test", label = "p.format", label.x.npc = 0.35, size = 3) +
+    scale_fill_manual(values = PAL_GROUP) +
+    labs(title = sprintf("%s - %s signature scores", COHORT, m), x = NULL, y = "Score") +
+    theme_bw(base_size = 11) + theme(legend.position = "none", strip.text.y = element_text(angle = 0))
+  save_fig(p, file.path(PLOTS, sprintf("boxplots_diagnostic_%s.tiff", m)), width = 8, height = 9, quiet = TRUE)
+  for (rg in REGIONS_LC) {
+    pr <- roc_overlay(diag_res, rg, m, sig_names, sprintf("ROC — %s — %s", rg, m))
+    if (!is.null(pr)) save_fig(pr, file.path(PLOTS, sprintf("ROC_%s_%s.tiff", rg, m)), width = 5, height = 6, quiet = TRUE)
+  }
+}
+print(p)
+cat("ALS-vs-control boxplots and ROC overlays written for", length(methods), "methods.\n")
+
+## Combined panel for the figure: rows = cervical (top) / lumbar (bottom); columns =
+## Eigengene, singscore, singscore-up, singscore-down. One file per cohort.
+## Size knobs: ROC_COMB_W / ROC_COMB_H (inches).
+ROC_COMB_W <- 16; ROC_COMB_H <- 10
+p_comb <- roc_combined(diag_res, REGIONS_LC, sig_names) +
+  patchwork::plot_annotation(title = sprintf("%s - distinguishing performance, ROC (ALS vs control)", COHORT),
+                             theme = theme(plot.title = element_text(face = "bold", size = 14)))
+save_fig(p_comb, file.path(PLOTS, "ROC_combined_main_methods.tiff"), width = ROC_COMB_W, height = ROC_COMB_H)
+```
+
+# 6. Phenotype correlations
+
+```{r phenotype, fig.width=8, fig.height=9}
+als <- scores_long[scores_long$Group == "ALS", ]
+dur_df <- als[!is.na(als$disease_duration) & als$disease_duration > 0, ]
+dur_summary   <- add_fdr(phenotype_cor(dur_df, "disease_duration"), "pearson_p", "pearson_FDR", by = "Region")
+onset_summary <- add_fdr(phenotype_cor(als, "disease_onset"), "pearson_p", "pearson_FDR", by = "Region")
+write_csv_safe(dur_summary,   file.path(OUT, "duration_correlation_summary.csv"))
+write_csv_safe(onset_summary, file.path(OUT, "onset_correlation_summary.csv"))
+for (m in methods) for (v in c("disease_duration", "disease_onset")) {
+  d <- (if (v == "disease_duration") dur_df else als)
+  d <- d[d$method == m & !is.na(d[[v]]), ]
+  p <- ggplot(d, aes(.data[[v]], score)) + geom_point(aes(colour = Onset_site), size = 1.8, alpha = 0.8) +
+    geom_smooth(method = "lm", formula = y ~ x, se = TRUE, colour = "black", linewidth = 0.5) +
+    ggpubr::stat_cor(method = "pearson", label.x.npc = 0.4, size = 3) +
+    facet_grid(signature ~ Region, scales = "free") +
+    labs(title = sprintf("%s - %s vs %s", COHORT, m, v), y = "Score") +
+    theme_bw(base_size = 11) + theme(strip.text.y = element_text(angle = 0))
+  save_fig(p, file.path(PLOTS, sprintf("scatter_%s_%s.tiff", sub("disease_", "", v), m)),
+           width = 8, height = 9, quiet = TRUE)
+}
+print(p)
+n6 <- rbind(data.frame(analysis = "disease_duration",
+                       as.data.frame(table(Region = dur_df$Region[dur_df$method == "ssGSEA" & dur_df$signature == "all_genes"]))),
+            data.frame(analysis = "age_at_onset",
+                       as.data.frame(table(Region = als$Region[als$method == "ssGSEA" & als$signature == "all_genes" & !is.na(als$disease_onset)]))))
+names(n6)[3] <- "n_ALS"
+write_csv_safe(n6, file.path(OUT, "n_samples_section6_phenotype.csv"))
+```
+
+## 6.1 Long vs short duration -- ROC (region median split)
+
+Previously discovery-only; now run for every cohort.
+
+```{r duration-roc}
+dur_roc <- duration_roc(scores_long, REGIONS_LC, sig_names, methods)
+dur_roc_summary <- results_to_df(dur_roc)
+dur_roc_summary <- dur_roc_summary[order(dur_roc_summary$region, dur_roc_summary$method, -dur_roc_summary$AUC), ]
+write_csv_safe(dur_roc_summary, file.path(OUT, "duration_class_roc_summary.csv"))
+for (rg in REGIONS_LC) for (m in methods) {
+  pr <- roc_overlay(dur_roc, rg, m, sig_names, sprintf("Duration ROC (Long vs Short) - %s - %s", rg, m))
+  if (!is.null(pr)) save_fig(pr, file.path(PLOTS, sprintf("ROC_duration_%s_%s.tiff", rg, m)), width = 5, height = 6, quiet = TRUE)
+}
+```
+
+# 7. Kaplan-Meier of disease duration (median split, log-rank)
+
+Every donor is an event, so each curve is the fraction of patients whose disease duration
+exceeds *t* -- a description of duration by score group, not a survival prediction.
+
+```{r km, fig.width=6, fig.height=6}
+km <- km_scores(scores_long, REGIONS_LC, sig_names, methods)
+km_summary <- results_to_df(km, drop = "data")
+km_summary <- add_fdr(km_summary, "logrank_p", "logrank_FDR")
+km_summary <- km_summary[order(km_summary$region, km_summary$logrank_p), ]
+write_csv_safe(km_summary, file.path(OUT, "km_logrank_summary.csv"))
+KMD <- file.path(PLOTS, "KM_curves"); dir.create(KMD, showWarnings = FALSE)
+## old C-notebook KM look (km_plot_classic in R/survival.R): title "region - signature [method]",
+## subtitle "<cohort>; n = .. ALS patients", log-rank p + medians box, compact at-risk table
+for (k in km) {
+  p <- km_plot_classic(k$data$disease_duration, rep(1L, nrow(k$data)), k$data$score,
+                       sprintf("%s — %s [%s]", k$region, k$signature, k$method),
+                       subtitle = sprintf("%s; n = %d ALS patients", COHORT, nrow(k$data)))
+  save_fig(p, file.path(KMD, sprintf("KM_%s_%s_%s.tiff", k$region, k$signature, k$method)), 6, 6, quiet = TRUE)
+}
+for (rg in REGIONS_LC) {
+  b <- km_summary[km_summary$region == rg, ][1, ]
+  k <- km[[paste(rg, b$signature, b$method, sep = "__")]]
+  p <- km_plot_classic(k$data$disease_duration, rep(1L, nrow(k$data)), k$data$score,
+                       sprintf("%s — %s [%s]", rg, k$signature, k$method),
+                       subtitle = sprintf("%s; n = %d ALS patients", COHORT, nrow(k$data)), base_size = 14)
+  print(p); save_fig(p, file.path(PLOTS, sprintf("KM_BEST_%s.tiff", rg)), 6, 6)
+}
+write_csv_safe(as.data.frame(table(Region = km[[1]]$data$Region)), file.path(OUT, "n_samples_section8_km.csv"))
+```
+
+# 8. Clinical Cox -- the covariates on their own
+
+Sex, age at onset and onset site (Bulbar vs Limb; other / mixed / unknown onset excluded), in the
+same ALS patients as the signature Cox in section 9. Two models:
+
+* **univariate** -- each clinical variable alone;
+* **multivariate** -- the three together, plus platform where it varies (GSE153960). This is
+  exactly the covariate model the signature scores are added to in section 9, so it is the
+  clinical baseline those models are read against.
+
+Plus the molecular subtype (`r paste(SUBTYPE_KEEP, collapse = " vs ")`) where the cohort carries it.
+
+```{r demo-cox, fig.width=12, fig.height=5}
+n9 <- do.call(rbind, lapply(REGIONS_LC, function(rg) { d <- demo_base_set(clinical, rg)
+  data.frame(Region = rg, n_ALS = nrow(d), n_Limb = sum(d$Onset_site == "Limb"), n_Bulbar = sum(d$Onset_site == "Bulbar")) }))
+write_csv_safe(n9, file.path(OUT, "n_samples_section8_clinical_cox.csv"))
+print(n9, row.names = FALSE)
+demo_summary <- demographic_cox(clinical, REGIONS_LC)
+write_csv_safe(demo_summary, file.path(OUT, "cox_demographic_summary.csv"))
+print(demo_summary[, c("region", "predictor", "model", "n", "HR", "CIlow", "CIhigh", "p")], row.names = FALSE)
+demo_summary$label <- paste(demo_summary$region, demo_summary$predictor, sep = " | ")
+p <- forest_plot(demo_summary, "HR", "CIlow", "CIhigh", "p", "label", facet = "model",
+                 title = sprintf("%s - clinical predictors of disease duration (Cox)", COHORT),
+                 subtitle = "multivariate = Sex + age at onset + onset site (+ platform where it varies)")
+print(p); save_fig(p, file.path(PLOTS, "cox_demographic_forest.tiff"), 12, 0.175 * nrow(demo_summary) + 2)
+```
+
+# 9. Cox regression on VST scores (covariates in-formula)
+
+The same eight methods recomputed on the **uncorrected** VST, so Sex / platform are adjusted once,
+in the model. Score per 1 SD, added to the section-8 clinical baseline (age at onset + Sex + onset
+site, + platform where it varies); HR > 1 = higher score, shorter duration (read `ssGSEA_down`
+the other way round).
+
+```{r cox, fig.width=12, fig.height=8}
+SV <- score_all(vst_mat, S)
+scores_vst <- dplyr::left_join(SV$long, clinical, by = "Sample")
+write_csv_safe(scores_vst, file.path(OUT, "signature_scores_vst_long.csv"))
+cox_summary <- add_fdr(cox_scores(scores_vst, REGIONS_LC, sig_names, methods), "score_p", "score_FDR")
+write_csv_safe(cox_summary, file.path(OUT, "cox_summary.csv"))
+
+## Cox + AFT forest size knobs (inches): height = FOREST_ROW_H * rows + FOREST_PAD (tightened 2026-11-11; was 0.16 / 3)
+FOREST_W <- 12; FOREST_ROW_H <- 0.11; FOREST_PAD <- 2.2
+fd <- cox_summary; fd$label <- paste(fd$region, fd$signature, sep = " | ")
+fd <- fd[order(fd$method, fd$region, fd$signature), ]
+for (grp in list(list(MAIN_METHODS, "main_eigengene_singscore", "main-text scoring methods"),
+                 list(setdiff(methods, MAIN_METHODS), "supp_ssGSEA_deltaZ", "supplementary scoring methods"))) {
+  d <- fd[fd$method %in% grp[[1]], ]; if (!nrow(d)) next
+  d$method <- factor(d$method, levels = grp[[1]])
+  p <- forest_plot(d, "score_HR", "score_CIlow", "score_CIhigh", "score_p", "label", facet = "method",
+                   title = sprintf("%s - Cox regression, %s", COHORT, grp[[3]]),
+                   subtitle = "per 1 SD; adjusted for age at onset, sex, onset site (+ platform where it varies)")
+  print(p); save_fig(p, file.path(PLOTS, sprintf("cox_forest_%s.tiff", grp[[2]])), FOREST_W, FOREST_ROW_H * nrow(d) + FOREST_PAD)
+}
+```
+
+## 9.1 Does the signature add to the clinical baseline? (likelihood-ratio test)
+
+Each score model is compared with the section-8 clinical baseline (age at onset + Sex + onset
+site, + platform where it varies) **fitted on the same patients**: likelihood-ratio test,
+1 df, and the gain in C-index. BH FDR is taken over the 24 signature x method tests of a region.
+The gain in C is apparent (in-sample), so read it as a relative size, not as validated
+discrimination.
+
+```{r cox-lrt, fig.width=11, fig.height=7}
+cox_summary <- add_fdr(cox_summary, "LRT_p", "LRT_FDR")
+write_csv_safe(cox_summary, file.path(OUT, "cox_summary.csv"))
+lrt_tab <- cox_summary[, c("region", "signature", "method", "n", "C_index_clinical", "C_index", "delta_C_index",
+                           "LRT_chisq", "LRT_p", "LRT_FDR", "score_HR", "score_p")]
+lrt_tab <- lrt_tab[order(lrt_tab$region, lrt_tab$LRT_p), ]
+write_csv_safe(lrt_tab, file.path(OUT, "cox_LRT_added_value.csv"))
+print(transform(lrt_tab[lrt_tab$method %in% MAIN_METHODS, ],
+                C_index_clinical = round(C_index_clinical, 3), C_index = round(C_index, 3), delta_C_index = round(delta_C_index, 3),
+                LRT_chisq = round(LRT_chisq, 2), LRT_p = signif(LRT_p, 2), LRT_FDR = signif(LRT_FDR, 2),
+                score_HR = round(score_HR, 2), score_p = signif(score_p, 2)), row.names = FALSE)
+
+sig_lab <- c(all_genes = "All signature genes", core_genes = "Core matrisome", asso_genes = "Matrisome-associated")
+lrt_cat <- function(p) factor(ifelse(p < 0.01, "p < 0.01", ifelse(p < 0.05, "p < 0.05", ifelse(p < 0.1, "p < 0.1", "n.s."))),
+                              levels = c("p < 0.01", "p < 0.05", "p < 0.1", "n.s."))
+LRT_COLS <- c(`p < 0.01` = "#B2182B", `p < 0.05` = "#EF8A62", `p < 0.1` = "#FDDBC7", `n.s.` = "grey70")
+
+## (A) dumbbell: clinical-only C -> clinical + score C, main methods
+dd <- lrt_tab[lrt_tab$method %in% MAIN_METHODS, ]
+dd$sig <- factor(sig_lab[dd$signature], levels = sig_lab)
+dd$method <- factor(dd$method, levels = rev(MAIN_METHODS)); dd$cat <- lrt_cat(dd$LRT_p)
+dd$lab <- sprintf("LRT p=%s", formatC(dd$LRT_p, format = "g", digits = 2))
+cbase <- unique(dd[, c("region", "C_index_clinical")])
+pA <- ggplot(dd, aes(y = method)) +
+  geom_vline(data = cbase, aes(xintercept = C_index_clinical), linetype = "dashed", colour = "grey50") +
+  geom_segment(aes(x = C_index_clinical, xend = C_index, yend = method), colour = "grey60") +
+  geom_point(aes(x = C_index_clinical), shape = 21, fill = "white", size = 2.4) +
+  geom_point(aes(x = C_index, fill = cat), shape = 21, size = 3.4) +
+  geom_text(aes(x = pmax(C_index, C_index_clinical), label = lab), hjust = -0.15, size = 2.8) +
+  scale_fill_manual(values = LRT_COLS, drop = FALSE, name = "LRT (score added)") +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.35))) +
+  facet_grid(sig ~ region) +
+  labs(title = sprintf("%s - does the signature add to the clinical model?", COHORT),
+       subtitle = "open = clinical baseline (age at onset + sex + onset site [+ platform]); filled = + signature score",
+       x = "Harrell's C-index (apparent)", y = NULL) +
+  theme_bw(base_size = 11) + theme(strip.text = element_text(face = "bold"), legend.position = "bottom")
+print(pA); save_fig(pA, file.path(PLOTS, "cox_LRT_added_value_dumbbell.tiff"), 11, 7)
+
+## (B) all eight methods: -log10 LRT p, delta C printed in the cell
+hm <- lrt_tab; hm$sig <- factor(sig_lab[hm$signature], levels = rev(sig_lab))
+hm$method <- factor(hm$method, levels = methods)
+hm$txt <- sprintf("%+.3f%s", hm$delta_C_index, ifelse(hm$LRT_FDR < 0.05, "\n(FDR<.05)", ""))
+pB <- ggplot(hm, aes(method, sig, fill = -log10(LRT_p))) + geom_tile(colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = txt), size = 2.8, lineheight = 0.85) +
+  scale_fill_gradient(low = "white", high = "#B2182B", limits = c(0, max(3, max(-log10(hm$LRT_p), na.rm = TRUE))),
+                      name = expression(-log[10]~LRT~p)) +
+  facet_wrap(~ region, ncol = 1) +
+  labs(title = sprintf("%s - added value of each score over the clinical baseline", COHORT),
+       subtitle = "cell text = gain in C-index; colour = LRT p (white = none; p = 0.05 at 1.3)", x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) + theme(axis.text.x = element_text(angle = 30, hjust = 1), panel.grid = element_blank())
+print(pB); save_fig(pB, file.path(PLOTS, "cox_LRT_added_value_heatmap.tiff"), 11, 6)
+```
+
+## 9.2 Proportional-hazards assumption (Schoenfeld residuals)
+
+Every Cox model in sections 8-9 is tested with `survival::cox.zph` (scaled Schoenfeld residuals
+against Kaplan-Meier-transformed time): one p for the score term, one global p for the whole
+model. p < `r PH_ALPHA` flags a hazard ratio that changes over the course of the disease; such a
+model's HR is an average over follow-up, and the AFT models in 9.3 -- which do not need the PH
+assumption (log-normal, log-logistic) -- are the check that the conclusion does not depend on it.
+These tests are diagnostics, not inference: they are reported unadjusted.
+
+```{r cox-ph, fig.width=11, fig.height=6}
+ph_tab <- cox_summary[, c("region", "signature", "method", "n", "score_HR", "score_p", "PH_score_p", "PH_global_p")]
+ph_tab$PH_flag <- ph_tab$PH_score_p < PH_ALPHA | ph_tab$PH_global_p < PH_ALPHA
+write_csv_safe(ph_tab, file.path(OUT, "cox_PH_check_scores.csv"))
+cat(sprintf("Score Cox models: %d of %d flagged (score term p < %.2f: %d; global p < %.2f: %d)\n",
+            sum(ph_tab$PH_flag, na.rm = TRUE), nrow(ph_tab), PH_ALPHA,
+            sum(ph_tab$PH_score_p < PH_ALPHA, na.rm = TRUE), PH_ALPHA, sum(ph_tab$PH_global_p < PH_ALPHA, na.rm = TRUE)))
+print(ph_tab[ph_tab$method %in% MAIN_METHODS, ], row.names = FALSE, digits = 3)
+
+demo_ph <- demo_summary[, c("region", "predictor", "model", "n", "HR", "p", "PH_term_p", "PH_global_p")]
+write_csv_safe(demo_ph, file.path(OUT, "cox_PH_check_clinical.csv"))
+cat("\nClinical Cox (section 8):\n"); print(demo_ph, row.names = FALSE, digits = 3)
+
+## heatmap: PH p of the score term, every signature x method x region
+hp <- ph_tab; hp$sig <- factor(sig_lab[hp$signature], levels = rev(sig_lab)); hp$method <- factor(hp$method, levels = methods)
+hp$txt <- sprintf("%.2f%s", hp$PH_score_p, ifelse(hp$PH_global_p < PH_ALPHA, "\n(global*)", ""))
+pP <- ggplot(hp, aes(method, sig, fill = PH_score_p < PH_ALPHA)) + geom_tile(colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = txt), size = 2.8, lineheight = 0.85) +
+  scale_fill_manual(values = c(`FALSE` = "grey90", `TRUE` = "#EF8A62"),
+                    labels = c(`FALSE` = "PH holds", `TRUE` = sprintf("PH violated (p < %.2f)", PH_ALPHA)), name = NULL) +
+  facet_wrap(~ region, ncol = 1) +
+  labs(title = sprintf("%s - proportional-hazards check of the score Cox models", COHORT),
+       subtitle = "cell = cox.zph p of the score term; (global*) = global test p < 0.05", x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) + theme(axis.text.x = element_text(angle = 30, hjust = 1), panel.grid = element_blank(),
+                                        legend.position = "bottom")
+print(pP); save_fig(pP, file.path(PLOTS, "cox_PH_check_heatmap.tiff"), 11, 6)
+
+## Schoenfeld residual plots: the score term of the main-text models, all-gene signature
+sch <- do.call(rbind, lapply(REGIONS_LC, function(rg) do.call(rbind, lapply(MAIN_METHODS, function(m) {
+  s <- score_surv_set(scores_vst, rg, "all_genes", m); if (is.null(s)) return(NULL)
+  fit <- survival::coxph(stats::as.formula(paste("survival::Surv(disease_duration, event) ~", paste(s$rhs, collapse = " + "))), data = s$d)
+  z <- survival::cox.zph(fit, transform = "km")
+  data.frame(region = rg, method = m, time = z$time, beta_t = z$y[, "score"],
+             lab = sprintf("%s\nzph p = %.2g", m, z$table["score", "p"])) }))))
+pS <- ggplot(sch, aes(time, beta_t)) + geom_point(size = 1, alpha = 0.6) +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE, colour = "#B2182B", linewidth = 0.7) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  facet_wrap(region ~ lab, scales = "free_y", nrow = 2) +
+  labs(title = sprintf("%s - scaled Schoenfeld residuals of the score term (all-gene signature)", COHORT),
+       subtitle = "a flat smooth = constant hazard ratio over disease duration", x = "Disease duration (months)", y = "Beta(t) for score") +
+  theme_bw(base_size = 10)
+print(pS); save_fig(pS, file.path(PLOTS, "cox_PH_schoenfeld_main_methods.tiff"), 12, 6)
+```
+
+## 9.3 Accelerated failure time (AFT) models
+
+The Cox model describes how the score shifts the **hazard** (instantaneous rate of death) and
+assumes that shift is constant over time (9.2). An AFT model (`survival::survreg`) describes how
+the score **stretches or shrinks the time scale** itself: the time ratio (TR) per 1 SD of the
+score multiplies the expected disease duration (TR = 0.8 -> 20% shorter duration). For a study
+in which every donor died and the question is "is the score associated with disease duration",
+the TR is the more direct effect size, and the log-normal / log-logistic AFT does not assume
+proportional hazards. Same patients and covariates as section 9; three error distributions,
+compared by AIC. Note that with no censoring the log-normal AFT is ordinary least squares on
+log(duration). The Weibull model is both a PH and an AFT model, so its TR and the Cox HR must
+point the same way (TR < 1 <-> HR > 1).
+
+```{r aft, fig.width=12, fig.height=8}
+aft_summary <- add_fdr(aft_scores(scores_vst, REGIONS_LC, sig_names, methods), "TR_p", "TR_FDR", by = c("region", "dist"))
+write_csv_safe(aft_summary, file.path(OUT, "aft_summary.csv"))
+cat("Best-fitting distribution (lowest AIC), number of score models:\n")
+print(table(aft_summary$dist[aft_summary$best_AIC], aft_summary$region[aft_summary$best_AIC]))
+
+## side-by-side with the Cox result of the same model
+cmp <- merge(aft_summary[aft_summary$best_AIC, c("region", "signature", "method", "dist", "n", "TR", "TR_CIlow", "TR_CIhigh", "TR_p", "TR_FDR")],
+             cox_summary[, c("region", "signature", "method", "score_HR", "score_p", "score_FDR", "PH_score_p")],
+             by = c("region", "signature", "method"))
+cmp$direction_agrees <- (cmp$TR < 1) == (cmp$score_HR > 1)
+cmp$both_p05 <- cmp$TR_p < 0.05 & cmp$score_p < 0.05
+cmp <- cmp[order(cmp$region, cmp$TR_p), ]
+write_csv_safe(cmp, file.path(OUT, "aft_vs_cox_summary.csv"))
+cat(sprintf("\nBest-AIC AFT vs Cox: direction agrees in %d / %d models; p < 0.05 in Cox %d, AFT %d, both %d\n",
+            sum(cmp$direction_agrees), nrow(cmp), sum(cmp$score_p < 0.05), sum(cmp$TR_p < 0.05), sum(cmp$both_p05)))
+print(cmp[cmp$method %in% MAIN_METHODS, ], row.names = FALSE, digits = 3)
+
+## forest of the best-AIC TR, main / supplementary methods (as section 9)
+fa <- aft_summary[aft_summary$best_AIC, ]; fa$label <- paste(fa$region, fa$signature, sep = " | ")
+fa <- fa[order(fa$method, fa$region, fa$signature), ]
+for (grp in list(list(MAIN_METHODS, "main_eigengene_singscore", "main-text scoring methods"),
+                 list(setdiff(methods, MAIN_METHODS), "supp_ssGSEA_deltaZ", "supplementary scoring methods"))) {
+  d <- fa[fa$method %in% grp[[1]], ]; if (!nrow(d)) next
+  d$method <- factor(d$method, levels = grp[[1]]); d$label <- paste0(d$label, " [", d$dist, "]")
+  d <- d[order(d$region, d$signature, d$method), ]   # row order cervical -> lumbar in every panel (label carries [dist])
+  p <- forest_plot(d, "TR", "TR_CIlow", "TR_CIhigh", "TR_p", "label", facet = "method",
+                   title = sprintf("%s - AFT time ratio, %s", COHORT, grp[[3]]),
+                   subtitle = "per 1 SD; best-AIC distribution in brackets; TR < 1 = shorter disease duration;\nadjusted for age at onset, sex, onset site (+ platform where it varies)",
+                   xlab = "Time ratio (95% CI, log scale)")
+  print(p); save_fig(p, file.path(PLOTS, sprintf("aft_forest_%s.tiff", grp[[2]])), FOREST_W, FOREST_ROW_H * nrow(d) + FOREST_PAD)
+}
+
+## agreement: Cox log HR vs AFT -log TR, every distribution
+ag <- merge(aft_summary, cox_summary[, c("region", "signature", "method", "score_HR")], by = c("region", "signature", "method"))
+pA2 <- ggplot(ag, aes(log(score_HR), -log(TR), colour = dist, shape = region)) +
+  geom_hline(yintercept = 0, colour = "grey70") + geom_vline(xintercept = 0, colour = "grey70") +
+  geom_point(size = 2, alpha = 0.8) +
+  labs(title = sprintf("%s - Cox vs AFT effect sizes", COHORT),
+       subtitle = "each point = one signature x method model; upper-right = higher score, shorter duration",
+       x = "Cox log(HR) per 1 SD", y = "AFT -log(TR) per 1 SD", colour = "AFT distribution", shape = NULL) +
+  theme_bw(base_size = 11)
+print(pA2); save_fig(pA2, file.path(PLOTS, "aft_vs_cox_agreement.tiff"), 7, 5.5)
+```
+
+# 10. Export
+
+```{r export}
+saveRDS(list(cohort = COHORT, clinical = clinical, signatures = S, sig_sizes = sig_sizes,
+             scores_long = scores_long, scores_vst = scores_vst, diag_summary = diag_summary,
+             dur_summary = dur_summary, onset_summary = onset_summary, dur_roc_summary = dur_roc_summary,
+             km_summary = km_summary, cox_summary = cox_summary, demo_summary = demo_summary,
+             aft_summary = aft_summary, aft_vs_cox = cmp),
+        file.path(OUT, "signature_stage.rds"))
+sessionInfo()
+```

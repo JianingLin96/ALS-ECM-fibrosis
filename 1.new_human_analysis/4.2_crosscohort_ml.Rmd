@@ -1,0 +1,388 @@
+---
+title: "7. Cross-cohort model ranking (leakage-free, four datasets)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+```{r init}
+source("R/packages.R"); source("R/config.R"); source("R/io.R"); source("R/de.R")
+source("R/scoring.R"); source("R/survival.R"); source(file.path(DIR_ROOT_R, "figures.R"))
+OUT   <- file.path(DIR_RESULTS, "crosscohort", RESULT_TAG, "ml")
+PLOTS <- file.path(OUT, "plots"); dir.create(PLOTS, recursive = TRUE, showWarnings = FALSE)
+pkg_report(); config_report()
+CO <- names(COHORTS)
+check_inputs(stats::setNames(vapply(CO, stage_file, "", stage = "prognostic"), paste0(CO, "_prognostic")))
+```
+
+Replaces the old per-region frozen-model transfer (D sec.9 / val-2 sec.6-7a). **Two-way
+cohort-level split**: train each learner on one cohort's ALS (both regions), test on the other
+cohort's two datasets, both directions -- every C-index is out-of-sample and person-disjoint.
+Nothing is fitted on discovery and carried to validation: there is no winner refit, no compact
+signature and no frozen model. The KM / time-ROC figures use the same held-out predictions that
+produced the C-indices (each dataset scored by the model trained on the other cohort).
+
+> **Exploratory model comparison, not independent validation.** The same four datasets rank the
+> learners and report their performance. Within a cohort most patients give both regions, so
+> pooled training inflates the effective n and the bootstrap CIs are optimistic. Outcome:
+> cross-sectional association with fully observed duration.
+
+# 1. The four datasets
+
+```{r datasets}
+PR <- lapply(stats::setNames(CO, CO), load_stage, stage = "prognostic")
+## Freshness guard: stage 4 is knitted once per cohort, so after an upstream change one
+## cohort's prognostic_stage.rds can lag behind. Both must carry the CURRENT signature.
+sig_now <- load_signature()$Gene
+for (c in CO) {
+  extra <- setdiff(PR[[c]]$prog_genes, sig_now); miss <- setdiff(sig_now, PR[[c]]$prog_genes)
+  if (length(extra) || length(miss) > 5)
+    stop(sprintf("Stage 4 output of %s is stale (%d genes not in the current %d-gene signature, %d missing) -- re-knit 4.1_prognostic.Rmd for %s first.",
+                 c, length(extra), length(sig_now), length(miss), c))
+  cat(sprintf("%s stage-4 output: %d signature genes, built %s\n", c, length(PR[[c]]$prog_genes),
+              format(file.info(stage_file(c, "prognostic"))$mtime, "%Y-%m-%d %H:%M")))
+}
+common <- Reduce(intersect, lapply(PR, `[[`, "prog_genes"))
+common <- intersect(PR[[SIGNATURE_FROM]]$prog_genes, common)          # discovery gene order
+cat(sprintf("Signature genes common to all datasets: %d / %d\n", length(common), length(PR[[SIGNATURE_FROM]]$prog_genes)))
+datasets <- list()
+for (c in CO) for (r in names(PR[[c]]$datasets)) {
+  d <- PR[[c]]$datasets[[r]]
+  datasets[[paste(c, r, sep = "_")]] <- list(X = d$X[, common, drop = FALSE], time = d$time, event = d$event,
+                                             subjects = d$subjects)
+}
+subj <- lapply(CO, function(c) unique(unlist(lapply(datasets[grep(paste0("^", c), names(datasets))], `[[`, "subjects"))))
+shared <- Reduce(intersect, subj)
+cat(sprintf("Person-independence check: %d ALS subject(s) in both cohorts%s\n", length(shared),
+            if (length(shared)) paste0(" -- ", paste(shared, collapse = ", "), " (fix upstream in 0.1)") else " (as expected)"))
+stopifnot(!length(shared))
+print(sapply(datasets, function(d) nrow(d$X)))
+annotation <- PR[[SIGNATURE_FROM]]$annotation
+```
+
+
+# 2. Ranking under the three scaling modes (AUDIT C1)
+
+`test_self` reproduces the old table; `train` is the fix the audit originally proposed; `per_dataset` z-scores every
+dataset within itself (train and test alike). The configured primary mode is
+**`r CV_SCALING`**.
+
+```{r rank}
+learners <- make_learners()
+## one cache per scaling mode (the ~5 min x 3 step)
+RES <- lapply(stats::setNames(CV_SCALING_MODES, CV_SCALING_MODES), function(md)
+  cached(file.path(OUT, sprintf("cache_rank_%s.Rdata", md)),
+         key  = list(mode = md, data = lapply(datasets, `[`, c("X", "time", "event")),
+                     learners = names(learners), boot = CV_BOOT, seed = SEED, version = "no-refit"),
+         expr = { rk <- crosscohort_rank(datasets, learners, mode = md)
+                  list(mode = md, rank = rk, best = rk$agg$learner[1], parsimonious = parsimonious_pick(rk$agg)) }))
+
+for (md in names(RES)) {
+  R <- RES[[md]]
+  w <- tidyr::pivot_wider(transform(R$rank$long, cell = ifelse(is.na(C), paste("NA:", status), sprintf("%.2f [%.2f-%.2f]", C, lo, hi)))[, c("learner", "dataset", "cell")],
+                          names_from = dataset, values_from = cell)
+  tab <- dplyr::left_join(transform(R$rank$agg, mean_C = round(mean_C, 3), sd_C = round(sd_C, 3), min_C = round(min_C, 3)), w, by = "learner")
+  write_csv_safe(tab, file.path(OUT, sprintf("crosscohort_cindex_ranking_%s.csv", md)))
+  cat(sprintf("\n[%s] top mean C: %s (%.3f) | most parsimonious within 1 SD: %s\n", md, R$best,
+              R$rank$agg$mean_C[1], R$parsimonious))
+}
+st <- RES[[CV_SCALING]]$rank$long
+cat(sprintf("\nLearner x dataset cells evaluated (%s): %d / %d%s\n", CV_SCALING, sum(st$status == "ok"), nrow(st),
+            if (any(st$status != "ok")) " -- failures:" else " (no learner failed)"))
+if (any(st$status != "ok")) print(st[st$status != "ok", c("learner", "dataset", "status")], row.names = FALSE)
+write_csv_safe(st[, c("learner", "dataset", "trained_on", "C", "lo", "hi", "status")],
+               file.path(OUT, sprintf("crosscohort_cindex_long_%s.csv", CV_SCALING)))
+cmp <- do.call(rbind, lapply(RES, function(R) transform(R$rank$agg, scaling = R$mode)))
+cmp_w <- tidyr::pivot_wider(cmp[, c("learner", "scaling", "mean_C")], names_from = scaling, values_from = mean_C)
+cmp_w <- cmp_w[order(-cmp_w[[CV_SCALING]]), ]
+write_csv_safe(cmp_w, file.path(OUT, "crosscohort_scaling_mode_comparison.csv"))
+print(as.data.frame(cmp_w), row.names = FALSE)
+```
+
+## 2.1 Primary mode -- heatmap, held-out KM / time-ROC
+
+RSF and Ridge are tied on mean held-out C, so KM / time-ROC are drawn for **both**
+(`PLOT_LEARNERS`), from the held-out risks: each dataset scored by the model trained on the
+other cohort. Summary: `crosscohort_heldout_KM_ROC_RSF_Ridge.csv`.
+
+```{r primary, fig.width=7, fig.height=6}
+R <- RES[[CV_SCALING]]
+## C-index heatmap size knobs: saved TIFF width / height (inches), base text size (axis labels,
+## title, legend), number size inside the tiles (mm; 4.5 mm ~ 13 pt)
+HM_W <- 5; HM_H <- 6; HM_BASE <- 12; HM_CELL <- 4.5
+hm <- rbind(R$rank$long[, c("learner", "dataset", "C")], data.frame(learner = R$rank$agg$learner, dataset = "mean", C = R$rank$agg$mean_C))
+hm$dataset <- factor(hm$dataset, levels = c(names(datasets), "mean")); hm$learner <- factor(hm$learner, levels = rev(R$rank$agg$learner))
+p <- ggplot(hm, aes(dataset, learner, fill = C)) + geom_tile(colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", C), fontface = ifelse(dataset == "mean", "bold", "plain")), size = HM_CELL) +
+  geom_vline(xintercept = length(datasets) + 0.5, colour = "grey30") +
+  scale_fill_gradient2(low = "#4575B4", mid = "#FFFFBF", high = "#D73027", midpoint = 0.5, limits = c(0.35, 0.8),
+                       oob = scales::squish, name = "C-index") +
+  labs(title = sprintf("Cross-cohort held-out C-index (scaling: %s)", CV_SCALING), x = NULL, y = NULL) +
+  theme_minimal(base_size = HM_BASE) + theme(axis.text.x = element_text(angle = 25, hjust = 1), panel.grid = element_blank(), legend.position = "bottom")
+print(p); save_fig(p, file.path(PLOTS, "crosscohort_cindex_heatmap.tiff"), HM_W, HM_H)
+## Learners drawn: fixed by name (not "whatever ranks first"), so the figures cannot flip
+## between knits. RSF and Ridge are tied on mean held-out C (2026-10-03): one goes to the main
+## figure, the other to the supplement. File names carry the learner.
+PLOT_LEARNERS <- c("RSF", "Ridge")
+km_tab <- list()
+for (ln in PLOT_LEARNERS) for (k in names(datasets)) {
+  risk <- R$rank$risks[[paste(ln, k, sep = "|")]]
+  if (is.null(risk)) { cat(sprintf("  %s / %s: no held-out risk (learner failed) - skipped\n", ln, k)); next }
+  d <- datasets[[k]]; src <- R$rank$long$trained_on[R$rank$long$learner == ln & R$rank$long$dataset == k]
+  pk <- km_plot(d$time, d$event, risk, sprintf("%s - %s (held-out)", k, ln), subtitle = paste("trained on", src))
+  save_fig(pk, file.path(PLOTS, sprintf("crosscohort_KM_%s_%s.tiff", ln, k)), 6, 6.5)
+  roc <- time_roc(d$time, d$event, risk)
+  if (!is.null(roc)) save_fig(time_roc_plot(roc, sprintf("%s - %s time-ROC (held-out)", k, ln)),
+                              file.path(PLOTS, sprintf("crosscohort_ROC_%s_%s.tiff", ln, k)), 6, 5.2)
+  auc <- if (!is.null(roc)) stats::setNames(roc$AUC, roc$times) else NULL
+  km_tab[[paste(ln, k)]] <- data.frame(learner = ln, dataset = k, trained_on = src, n = length(d$time),
+    C = round(cidx(d$time, d$event, risk), 3), KM_logrank_p = signif(attr(pk, "logrank_p"), 3),
+    AUC_18mo = if (!is.null(auc) && "18" %in% names(auc)) round(auc[["18"]], 3) else NA,
+    AUC_36mo = if (!is.null(auc) && "36" %in% names(auc)) round(auc[["36"]], 3) else NA,
+    AUC_54mo = if (!is.null(auc) && "54" %in% names(auc)) round(auc[["54"]], 3) else NA)
+}
+km_tab <- do.call(rbind, km_tab); rownames(km_tab) <- NULL
+write_csv_safe(km_tab, file.path(OUT, "crosscohort_heldout_KM_ROC_RSF_Ridge.csv"))
+print(km_tab, row.names = FALSE)
+```
+
+### 2.1b Ridge -- integrated held-out KM and time-ROC (one row each)
+
+The same held-out Ridge risks as the per-dataset files above, drawn as two compact four-panel
+rows (discovery cervical / lumbar, validation cervical / lumbar). Risk groups = median split of the
+held-out risk within each dataset. Knobs: `INT_W`, `INT_H` (inches per row), `INT_BASE` (font),
+`INT_TXT` (in-panel text, mm).
+
+```{r ridge-integrated, fig.width=14, fig.height=4}
+INT_W <- 13; INT_W_ROC <- 10.5; INT_H <- 3.6; INT_BASE <- 10; INT_TXT <- 2.7   # ROC panels are square -> narrower row
+ds_lab <- function(k) { c <- sub("_.*$", "", k); r <- tools::toTitleCase(sub("^.*_", "", k))
+  sprintf("%s %s (%s)", if (c == SIGNATURE_FROM) "Discovery" else "Validation", tolower(r), c) }
+ord_k <- c(paste0(SIGNATURE_FROM, c("_cervical", "_lumbar")), paste0(setdiff(CO, SIGNATURE_FROM), c("_cervical", "_lumbar")))
+ord_k <- ord_k[ord_k %in% names(datasets)]
+km_d <- list(); km_a <- list(); roc_d <- list(); roc_a <- list()
+for (k in ord_k) {
+  risk <- R$rank$risks[[paste("Ridge", k, sep = "|")]]; if (is.null(risk)) next
+  d <- datasets[[k]]; lab <- ds_lab(k)
+  grp <- factor(ifelse(risk >= stats::median(risk), "High risk", "Low risk"), levels = c("Low risk", "High risk"))
+  fit <- survival::survfit(survival::Surv(d$time, d$event) ~ grp)
+  sd  <- broom::tidy(fit); sd$grp <- factor(sub("^grp=", "", sd$strata), levels = levels(grp))
+  ## start each curve at (0, 1) so the steps begin at the axis
+  sd  <- rbind(data.frame(time = 0, estimate = 1, grp = levels(grp)), sd[, c("time", "estimate", "grp")])
+  sd$panel <- lab; km_d[[k]] <- sd
+  med <- summary(fit)$table[, "median"]; nn <- table(grp)
+  plr <- 1 - stats::pchisq(survival::survdiff(survival::Surv(d$time, d$event) ~ grp)$chisq, df = 1)
+  km_a[[k]] <- data.frame(panel = lab, x = max(d$time), y = 1,
+    txt = sprintf("log-rank p = %s\nLow: n = %d, median %.0f mo\nHigh: n = %d, median %.0f mo",
+                  formatC(plr, format = "g", digits = 2), nn[[1]], med[1], nn[[2]], med[2]))
+  roc <- time_roc(d$time, d$event, risk)
+  if (!is.null(roc)) {
+    j0 <- which(roc$times > 0)
+    roc_d[[k]] <- do.call(rbind, lapply(j0, function(j) data.frame(panel = lab, FP = roc$FP[, j], TP = roc$TP[, j],
+                                                                   landmark = sprintf("%g mo", roc$times[j]))))
+    roc_a[[k]] <- data.frame(panel = lab, x = 0.98, y = 0.02,
+                             txt = paste(sprintf("%g mo: AUC %.2f", roc$times[j0], roc$AUC[j0]), collapse = "\n"))
+  }
+}
+km_d <- do.call(rbind, km_d); km_a <- do.call(rbind, km_a); roc_d <- do.call(rbind, roc_d); roc_a <- do.call(rbind, roc_a)
+lv <- vapply(ord_k, ds_lab, ""); km_d$panel <- factor(km_d$panel, lv); km_a$panel <- factor(km_a$panel, lv)
+roc_d$panel <- factor(roc_d$panel, lv); roc_a$panel <- factor(roc_a$panel, lv)
+roc_d$landmark <- factor(roc_d$landmark, unique(roc_d$landmark[order(as.numeric(sub(" mo", "", roc_d$landmark)))]))
+th <- theme_bw(base_size = INT_BASE) +
+  theme(strip.background = element_blank(), strip.text = element_text(face = "bold", hjust = 0),
+        legend.position = "bottom", legend.margin = margin(0, 0, 0, 0), legend.box.spacing = unit(2, "pt"),
+        panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"), plot.title.position = "plot")
+p_km <- ggplot(km_d, aes(time, estimate, colour = grp)) + geom_step(linewidth = 0.8) +
+  geom_text(data = km_a, aes(x, y, label = txt), inherit.aes = FALSE, hjust = 1, vjust = 1, size = INT_TXT, lineheight = 0.9) +
+  scale_colour_manual(values = c("Low risk" = "#377EB8", "High risk" = "#E41A1C"), breaks = c("Low risk", "High risk"), name = NULL) +
+  scale_y_continuous(limits = c(0, 1)) + facet_wrap(~ panel, nrow = 1, scales = "free_x") +
+  labs(title = "Ridge held-out risk: disease duration (Kaplan-Meier, median split)",
+       x = "Disease duration (months)", y = "Proportion with duration > t") + th
+p_roc <- ggplot(roc_d, aes(FP, TP, colour = landmark)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60") + geom_line(linewidth = 0.8) +
+  geom_text(data = roc_a, aes(x, y, label = txt), inherit.aes = FALSE, hjust = 1, vjust = 0, size = INT_TXT, lineheight = 0.9) +
+  scale_colour_manual(values = c("#1b9e77", "#d95f02", "#7570b3"), name = "Landmark") +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) + facet_wrap(~ panel, nrow = 1) +
+  labs(title = "Ridge held-out risk: time-dependent ROC", x = "1 - specificity", y = "Sensitivity") + th
+print(p_km); save_fig(p_km, file.path(PLOTS, "crosscohort_KM_Ridge_integrated.tiff"), INT_W, INT_H)
+print(p_roc); save_fig(p_roc, file.path(PLOTS, "crosscohort_ROC_Ridge_integrated.tiff"), INT_W_ROC, INT_H)
+```
+
+## 2.2 Ridge model -- how the signature genes are represented
+
+Ridge is linear: the risk score is a weighted sum of all signature genes (no gene is dropped).
+The ranking step keeps only held-out risks, so Ridge is **refitted here** on each training cohort
+with the same settings (primary scaling mode, `cv.glmnet` alpha = 0, lambda.min, seed `SEED`) to
+read its coefficients. Coefficients are on standardised expression, so they are comparable across
+genes; > 0 = higher expression, higher risk (shorter duration). The refit's held-out C-index is
+printed next to the ranking's, because `cv.glmnet` fold assignment can move lambda slightly.
+
+Five figures: (1) top coefficients, (2) agreement of the two training cohorts, (3) share of the
+model weight by matrisome division / category, (4) Ridge coefficient vs single-gene Cox log HR,
+(5) held-out risk panels (risk score, duration, expression of the top-weighted genes).
+Knobs: `RG_TOP` (genes in 1), `RG_LABEL` (labels in 2 / 4), `RG_HEAT` (genes in 5).
+
+```{r ridge-interpret, fig.width=8, fig.height=7}
+RG_TOP <- 20; RG_LABEL <- 10; RG_HEAT <- 15; RG1_BASE <- 14   # RG1_BASE = font size of plot 1
+sig_ann <- load_signature()[, c("Gene", "Direction", "Matrisome_Division", "Matrisome_Category")]
+coh_of  <- sub("_.*$", "", names(datasets))
+ridge_fit <- list(); ridge_chk <- list()
+for (c in CO) {
+  tr <- prepare_train(datasets, names(datasets)[coh_of == c], CV_SCALING)
+  set.seed(SEED); m <- learners$Ridge$fit(tr$X, tr$time, tr$event)
+  ridge_fit[[c]] <- m
+  for (k in names(datasets)[coh_of != c]) {
+    rk <- learners$Ridge$risk(m, prepare_test(datasets[[k]], tr, CV_SCALING))
+    ridge_chk[[k]] <- data.frame(trained_on = c, dataset = k, C_refit = round(cidx(datasets[[k]]$time, datasets[[k]]$event, rk), 3),
+                                 C_ranking = round(R$rank$long$C[R$rank$long$learner == "Ridge" & R$rank$long$dataset == k], 3),
+                                 r_risk_vs_ranking = round(stats::cor(rk, R$rank$risks[[paste("Ridge", k, sep = "|")]]), 3))
+  }
+}
+print(do.call(rbind, ridge_chk), row.names = FALSE)
+coef_long <- do.call(rbind, lapply(CO, function(c) {
+  co <- as.matrix(stats::coef(ridge_fit[[c]], s = "lambda.min"))
+  data.frame(gene = rownames(co), coef = as.numeric(co[, 1]), trained_on = c)
+}))
+coef_long <- merge(coef_long, sig_ann, by.x = "gene", by.y = "Gene", all.x = TRUE)
+coef_w <- tidyr::pivot_wider(coef_long[, c("gene", "trained_on", "coef")], names_from = trained_on, values_from = coef)
+coef_w <- merge(coef_w, sig_ann, by.x = "gene", by.y = "Gene", all.x = TRUE)
+coef_w$mean_abs <- rowMeans(abs(coef_w[, CO]))
+write_csv_safe(coef_w[order(-coef_w$mean_abs), ], file.path(OUT, "ridge_coefficients_both_training_cohorts.csv"))
+COH_COL <- stats::setNames(c("#7b3294", "#e08214"), CO)
+lab_trained <- function(x) paste("trained on", x)
+
+## (1) top coefficients, both training cohorts, split by division
+top <- coef_w$gene[order(-coef_w$mean_abs)][seq_len(min(RG_TOP, nrow(coef_w)))]
+d1 <- coef_long[coef_long$gene %in% top, ]
+d1$label <- paste0(d1$gene, ifelse(d1$Direction == "Up", " ↑", " ↓"))
+d1$label <- factor(d1$label, levels = unique(d1$label[order(stats::ave(d1$coef, d1$gene, FUN = mean))]))
+p1 <- ggplot(d1, aes(coef, label, colour = trained_on)) +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_line(aes(group = gene), colour = "grey75") + geom_point(size = 2.4) +
+  scale_colour_manual(values = COH_COL, labels = lab_trained, name = NULL) +
+  facet_grid(Matrisome_Division ~ ., scales = "free_y", space = "free_y") +
+  labs(title = sprintf("Ridge coefficients - top %d genes\nby mean |coefficient|", length(top)),
+       subtitle = "standardised expression; > 0 = higher expression,\nshorter duration; arrow = DE direction in ALS",
+       x = "Ridge coefficient", y = NULL) +
+  theme_bw(base_size = RG1_BASE) + theme(legend.position = "bottom", strip.text.y = element_text(angle = 0), plot.title.position = "plot")
+print(p1); save_fig(p1, file.path(PLOTS, "ridge_1_top_coefficients.tiff"), 7, 0.27 * length(top) + 2.4)
+
+## (2) agreement of the coefficients learned in the two cohorts
+rho  <- stats::cor(coef_w[[CO[1]]], coef_w[[CO[2]]], method = "spearman")
+same <- mean(sign(coef_w[[CO[1]]]) == sign(coef_w[[CO[2]]]))
+lab2 <- coef_w[order(-coef_w$mean_abs), ][seq_len(RG_LABEL), ]
+p2 <- ggplot(coef_w, aes(.data[[CO[1]]], .data[[CO[2]]], colour = Direction)) +
+  geom_hline(yintercept = 0, colour = "grey70") + geom_vline(xintercept = 0, colour = "grey70") +
+  geom_point(size = 1.8, alpha = 0.8) + geom_smooth(aes(group = 1), method = "lm", formula = y ~ x, se = FALSE, colour = "grey30", linewidth = 0.5) +
+  ggrepel::geom_text_repel(data = lab2, aes(label = gene), size = 3, fontface = "italic", show.legend = FALSE,
+                           max.overlaps = Inf, seed = SEED, bg.color = "white", bg.r = 0.12) +
+  scale_colour_manual(values = PAL_DIRECTION[c("Up", "Down")]) +
+  labs(title = "Ridge coefficients learned in each cohort",
+       subtitle = sprintf("%d genes; Spearman rho = %.2f; same sign in %.0f%%", nrow(coef_w), rho, 100 * same),
+       x = paste("coefficient, trained on", CO[1]), y = paste("coefficient, trained on", CO[2]), colour = "DE direction") +
+  theme_bw(base_size = 11) + theme(plot.title.position = "plot")
+print(p2); save_fig(p2, file.path(PLOTS, "ridge_2_coefficient_agreement.tiff"), 6, 5.5)
+
+## (3) share of total |coefficient| by division and by category vs share of genes
+share <- function(col) do.call(rbind, lapply(CO, function(c) {
+  x <- coef_long[coef_long$trained_on == c, ]
+  w <- tapply(abs(x$coef), x[[col]], sum); n <- table(x[[col]])
+  data.frame(trained_on = c, group = names(w), weight_share = as.numeric(w / sum(w)),
+             gene_share = as.numeric(n[names(w)] / sum(n)), level = col)
+}))
+d3 <- rbind(share("Matrisome_Division"), share("Matrisome_Category"))
+d3$level <- factor(ifelse(d3$level == "Matrisome_Division", "Division", "Category"), levels = c("Division", "Category"))
+write_csv_safe(d3, file.path(OUT, "ridge_weight_share_by_division_category.csv"))
+p3 <- ggplot(d3, aes(weight_share, reorder(group, weight_share), fill = trained_on)) +
+  geom_col(position = position_dodge(0.8), width = 0.75) +
+  geom_point(aes(x = gene_share, group = trained_on), position = position_dodge(0.8), shape = 124, size = 5, colour = "black") +
+  scale_fill_manual(values = COH_COL, labels = lab_trained, name = NULL) +
+  scale_x_continuous(labels = scales::percent) +
+  facet_grid(level ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "Share of the Ridge model weight (sum of |coefficient|)",
+       subtitle = "bar = share of model weight; black tick = share of signature genes\n(expected if all genes weighed equally)",
+       x = NULL, y = NULL) +
+  theme_bw(base_size = 11) + theme(legend.position = "bottom", strip.text.y = element_text(angle = 0), plot.title.position = "plot")
+print(p3); save_fig(p3, file.path(PLOTS, "ridge_3_weight_share_division_category.tiff"), 7, 5)
+
+## (4) Ridge coefficient vs single-gene Cox log HR (mean of the training cohort's two regions)
+d4 <- do.call(rbind, lapply(CO, function(c) {
+  pc <- do.call(rbind, PR[[c]]$per_gene_cox)
+  lhr <- tapply(log(pc$HR), pc$gene, mean)
+  x <- coef_long[coef_long$trained_on == c, ]; x$cox_logHR <- as.numeric(lhr[x$gene]); x
+}))
+r4 <- sapply(CO, function(c) { x <- d4[d4$trained_on == c, ]; stats::cor(x$coef, x$cox_logHR, method = "spearman", use = "complete.obs") })
+d4$panel <- sprintf("trained on %s (Spearman rho = %.2f)", d4$trained_on, r4[d4$trained_on])
+lab4 <- do.call(rbind, lapply(split(d4, d4$trained_on), function(x) x[order(-abs(x$coef)), ][seq_len(RG_LABEL), ]))
+p4 <- ggplot(d4, aes(cox_logHR, coef, colour = Direction)) +
+  geom_hline(yintercept = 0, colour = "grey70") + geom_vline(xintercept = 0, colour = "grey70") +
+  geom_point(size = 1.6, alpha = 0.8) +
+  ggrepel::geom_text_repel(data = lab4, aes(label = gene), size = 2.8, fontface = "italic", show.legend = FALSE,
+                           max.overlaps = Inf, seed = SEED, bg.color = "white", bg.r = 0.12) +
+  scale_colour_manual(values = PAL_DIRECTION[c("Up", "Down")]) + facet_wrap(~ panel) +
+  labs(title = "Ridge coefficient vs single-gene Cox effect",
+       subtitle = "Cox log HR per 1 SD, mean of the training cohort's cervical and lumbar models",
+       x = "single-gene Cox log(HR)", y = "Ridge coefficient", colour = "DE direction") +
+  theme_bw(base_size = 11) + theme(plot.title.position = "plot")
+print(p4); save_fig(p4, file.path(PLOTS, "ridge_4_coefficient_vs_cox.tiff"), 10, 5)
+
+## (5) held-out risk panels: risk score, disease duration, expression of the top-weighted genes
+for (k in names(datasets)) {
+  risk <- R$rank$risks[[paste("Ridge", k, sep = "|")]]; if (is.null(risk)) next
+  c_tr <- setdiff(CO, sub("_.*$", "", k)); d <- datasets[[k]]
+  ord <- order(risk); n <- length(risk); hi <- risk > stats::median(risk)
+  pd  <- data.frame(pos = seq_len(n), risk = risk[ord], time = d$time[ord], group = ifelse(hi[ord], "high", "low"))
+  cw  <- coef_long[coef_long$trained_on == c_tr, ]
+  hg  <- cw$gene[order(-abs(cw$coef))][seq_len(RG_HEAT)]
+  hg  <- hg[order(cw$coef[match(hg, cw$gene)])]
+  Z   <- scale_self(d$X)[ord, hg, drop = FALSE]; Z[Z > 2] <- 2; Z[Z < -2] <- -2
+  hz  <- data.frame(pos = rep(seq_len(n), length(hg)), gene = factor(rep(hg, each = n), levels = hg), z = as.numeric(Z))
+  g_a <- ggplot(pd, aes(pos, risk, colour = group)) + geom_point(size = 1.4) +
+    geom_vline(xintercept = sum(!hi) + 0.5, linetype = "dashed", colour = "grey40") +
+    scale_colour_manual(values = c(low = "#4575b4", high = "#d73027"), name = "risk group") +
+    labs(x = NULL, y = "Ridge risk score", title = sprintf("%s - held-out Ridge risk (trained on %s)", k, c_tr)) +
+    theme_bw(base_size = 10) + theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), plot.title.position = "plot")
+  g_b <- ggplot(pd, aes(pos, time, colour = group)) + geom_point(size = 1.4) +
+    geom_vline(xintercept = sum(!hi) + 0.5, linetype = "dashed", colour = "grey40") +
+    scale_colour_manual(values = c(low = "#4575b4", high = "#d73027"), guide = "none") +
+    labs(x = NULL, y = "disease duration (months)") +
+    theme_bw(base_size = 10) + theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+  g_c <- ggplot(hz, aes(pos, gene, fill = z)) + geom_tile() +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-2, 2), name = "z") +
+    labs(x = "patients ordered by risk score", y = NULL) +
+    theme_minimal(base_size = 10) + theme(axis.text.x = element_blank(), panel.grid = element_blank(),
+                                          axis.text.y = element_text(face = "italic"))
+  p5 <- patchwork::wrap_plots(g_a, g_b, g_c, ncol = 1, heights = c(1, 1, 1.6))
+  print(p5); save_fig(p5, file.path(PLOTS, sprintf("ridge_5_risk_panel_%s.tiff", k)), 7, 7.5)
+}
+```
+
+# 3. Shared replicated panel -- re-derived from the four per-gene Cox tables
+
+```{r shared-panel}
+cox <- list(); for (c in CO) for (r in names(PR[[c]]$per_gene_cox)) cox[[paste(c, r, sep = "_")]] <- PR[[c]]$per_gene_cox[[r]]
+derived <- sort(Reduce(intersect, lapply(cox, function(d) d$gene[d$p < 0.05 & d$HR > 1])))
+cat(sprintf("p<0.05 & HR>1 in all %d tables: %s\n", length(cox), paste(derived, collapse = ", ")))
+if (!setequal(derived, SHARED_PANEL))
+  warning("Derived panel differs from config SHARED_PANEL: only derived = ", paste(setdiff(derived, SHARED_PANEL), collapse = ","),
+          "; only config = ", paste(setdiff(SHARED_PANEL, derived), collapse = ","), call. = FALSE)
+allg <- sort(Reduce(union, lapply(cox, `[[`, "gene")))
+ov <- data.frame(gene = allg,
+                 n_sig_p05 = sapply(allg, function(g) sum(sapply(cox, function(d) g %in% d$gene[d$p < 0.05]))),
+                 n_sig_p05_HRgt1 = sapply(allg, function(g) sum(sapply(cox, function(d) g %in% d$gene[d$p < 0.05 & d$HR > 1]))))
+ov$sig_all_tables <- ov$n_sig_p05 == length(cox)
+ov$in_shared_panel <- ov$gene %in% SHARED_PANEL
+for (nm in names(cox)) { i <- match(allg, cox[[nm]]$gene); ov[[paste0(nm, ".HR")]] <- round(cox[[nm]]$HR[i], 2); ov[[paste0(nm, ".p")]] <- signif(cox[[nm]]$p[i], 3) }
+ov <- ov[order(-ov$n_sig_p05_HRgt1, -ov$n_sig_p05, ov$gene), ]
+write_csv_safe(ov, file.path(OUT, "per_gene_cox_significant_overlap.csv"))
+print(ov[ov$sig_all_tables | ov$in_shared_panel, 1:5], row.names = FALSE)
+saveRDS(list(results = RES, derived_panel = derived, overlap = ov),
+        file.path(OUT, "crosscohort_ml_stage.rds"))
+sessionInfo()
+```

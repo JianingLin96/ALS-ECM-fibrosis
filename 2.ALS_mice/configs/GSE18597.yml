@@ -1,0 +1,28 @@
+## configs/GSE18597.yml
+## Mouse SOD1 microarray time-course. Uses limma instead of DESeq2.
+## Specific contrast = D126 SOD1 vs WT (matches original notebook),
+## but the time-course extras (maSigPro) live in scripts/GSE18597_masigpro.R
+
+gse_id:           GSE18597
+platform:         microarray
+organism:         mouse
+contrast_label:   "SOD1_D126 vs WT_D126"
+
+## For limma: a contrast string in makeContrasts(contrasts = ...)
+contrast_string:  "SOD1_D126 - WT_D126"
+
+lfc_cutoff:       0.263
+padj_cutoff:      0.05
+pval_col:         adj.P.Val        # limma column name
+lfc_col:          logFC            # limma column name
+
+go_ontology:      "ALL"
+gsea_pvalue_cutoff: 0.25
+gsea_term_filter: "extracellular matrix"
+gsea_qvalue_thresh: 0.01
+matrisome_file:   "reference/Mm_Matrisome_Masterlist.csv"
+
+pca_color_by:     Group
+extra_pca_by:     [Genotype, Timepoint]
+umap_n_neighbors: 10
+

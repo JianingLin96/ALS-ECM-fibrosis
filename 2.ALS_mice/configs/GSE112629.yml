@@ -1,0 +1,32 @@
+## configs/GSE112629.yml
+## Mouse FUS RNA-seq. Simple design, no batch.
+
+gse_id:           GSE112629
+platform:         rnaseq
+organism:         mouse
+contrast_label:   "FUS D120 vs WT D120"
+
+## DESeq2
+design:           "~ Group"
+reference_level:  WT_D120
+contrast:         [Group, FUS_D120, WT_D120]
+min_count:        10
+min_frac:         0.10   # >= min_count in >= 10% of samples (min 3); was a fixed min_samples (2026-10-01)
+transform:        rlog
+batch_col:        ~       # null — no ComBat
+
+## DE thresholds (for volcano + DE summary)
+lfc_cutoff:       0.263
+padj_cutoff:      0.05
+
+## GSEA
+go_ontology:      "ALL"
+gsea_pvalue_cutoff: 0.25
+gsea_term_filter: "extracellular matrix"
+gsea_qvalue_thresh: 0.01
+matrisome_file:   "reference/Mm_Matrisome_Masterlist.csv"
+
+## QC
+pca_color_by:     Group
+extra_pca_by:     ~
+umap_n_neighbors: 6

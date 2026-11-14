@@ -1,0 +1,556 @@
+---
+title: "1. Differential expression"
+subtitle: "`r params$cohort`"
+date: "`r Sys.Date()`"
+params:
+  cohort: "GSE272626"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+```{r init}
+source("R/packages.R"); source("R/config.R"); source("R/io.R"); source("R/de.R")
+source(file.path(DIR_ROOT_R, "figures.R"))
+set.seed(SEED)
+
+COHORT <- params$cohort
+CFG    <- cohort_cfg(COHORT)
+OUT    <- out_dir(COHORT, "de")
+PLOTS  <- file.path(OUT, "plots"); dir.create(PLOTS, showWarnings = FALSE)
+
+pkg_report(); config_report()
+cat(sprintf("\ncohort: %s (%s)\ndesign covariates: %s\n",
+            CFG$id, CFG$label, paste(c(CFG$covars, EXTRA_COVARS), collapse = " + ")))
+ledger_reset()
+```
+
+**Inputs** (nothing from other stages -- this is the entry point):
+
+```{r inputs}
+check_inputs(c(cohort_export = CFG$rdata, matrisome_masterlist = MATRISOME_CSV,
+               subtype_table = if (!is.null(CFG$subtype_csv)) CFG$subtype_csv))
+```
+
+**Outputs** go to `r OUT`; `de_stage.rds` (DE results incl. dds objects, this cohort's concordant
+signature, all-gene overlap) is the input of stages 2-6. Slow step: DESeq2 (cached per region).
+
+# 1. Input
+
+Pre-filtered exports from `1.0_human_integration`. No sample filtering is repeated here --
+`1.0` is the single source of truth for which samples exist.
+
+> **`r if (isTRUE(CFG$shared_controls)) "Shared controls." else ""`**
+> `r if (isTRUE(CFG$shared_controls)) "This cohort's export contains the SAME pooled control samples as the other cohort's; only the ALS arm differs. The ALS-vs-control comparison is therefore a half-replication (new cases, identical controls), and the genuinely independent validation is the within-ALS prognostic analysis. See AUDIT.md S2." else ""`
+
+```{r load}
+dat <- load_cohort(COHORT)
+for (rg in names(dat)) {
+  d <- dat[[rg]]
+  cat(sprintf("\n%s: %d genes x %d samples\n", rg, nrow(d$counts), ncol(d$counts)))
+  design_report(d$clinical, COHORT, rg)
+}
+```
+
+## 1.1 Clinical summary (Table 1) per region
+
+Same variable list for every cohort (`TABLE1_VARS` in config); a variable a cohort does not
+carry is dropped with a message. PMI and disease duration are median [IQR].
+
+```{r table1, results='asis'}
+for (rg in names(dat)) {
+  t1 <- clinical_table1(dat[[rg]]$clinical)
+  write.csv(t1, file.path(OUT, sprintf("%s_%s_Table1_clinical_summary.csv", COHORT, tolower(rg))))
+  print(knitr::kable(t1, caption = sprintf("Table 1 - %s %s (ALS vs Control; controls shown per source cohort, p = ALS vs pooled controls)", COHORT, rg)))
+}
+```
+
+## 1.2 Overall PCA (blind VST, all samples)
+
+Overview only -- not an input to any test. Blind VST on the pooled region matrices.
+
+```{r pca-overall, fig.width=8, fig.height=6}
+cl_all  <- do.call(rbind, lapply(dat, `[[`, "clinical"))
+cnt_all <- do.call(cbind, lapply(dat, `[[`, "counts"))[, cl_all$Sample]
+vsd_all <- cached(file.path(OUT, "PCA_overall_VST.Rdata"),
+                  key  = list(cohort = COHORT, samples = colnames(cnt_all)),
+                  expr = DESeq2::vst(DESeq2::DESeqDataSetFromMatrix(
+                    cnt_all, colData = data.frame(row.names = cl_all$Sample,
+                                                  Region = cl_all$Region, Sex = cl_all$Sex,
+                                                  Group = cl_all$Group, platform = cl_all$platform),
+                    design = ~ 1), blind = TRUE))
+pca_all <- DESeq2::plotPCA(vsd_all, intgroup = c("Region", "Sex", "Group", "platform"),
+                           returnData = TRUE)
+pv <- round(100 * attr(pca_all, "percentVar"))
+p_pca <- ggplot(pca_all, aes(PC1, PC2, colour = Region, shape = Group)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  labs(x = sprintf("PC1: %d%%", pv[1]), y = sprintf("PC2: %d%%", pv[2]),
+       title = sprintf("%s - overall PCA (blind VST, top 500 variable genes)", COHORT)) +
+  theme_bw(base_size = 12)
+print(p_pca)
+save_fig(p_pca, file.path(PLOTS, "PCA_overall_region_group.tiff"), width = 8, height = 6)
+p_pca2 <- p_pca + aes(colour = platform, shape = Sex) +
+  labs(title = sprintf("%s - overall PCA by platform / sex", COHORT))
+print(p_pca2)
+save_fig(p_pca2, file.path(PLOTS, "PCA_overall_platform_sex.tiff"), width = 8, height = 6)
+```
+
+## 1.3 Do the main axes of variation track RNA quality, age or PMI? (AUDIT S1 / Q5)
+
+Per region: blind VST of the DE-filtered counts, PCA on the top 500 variable genes, each of
+PC1-10 regressed on each covariate. `var_expl_pct` = share of the top-gene variance the
+covariate accounts for through PC1-10; `p_partial` = the covariate's p with Group + platform
+already in the model (does it explain a PC beyond disease status and sequencing batch?).
+Read RIN / age / PMI against platform and Sex, the two known technical / biological axes.
+
+```{r pc-covariates, fig.width=10, fig.height=5}
+PC_VARS <- c("Group", "RIN", "age_at_death", "PMI", "platform", "Sex")
+pc_cov <- do.call(rbind, lapply(names(dat), function(rg) {
+  cnt <- dat[[rg]]$counts
+  keep <- rowSums(cnt >= FILTER_DE$min_count) >= max(3, floor(FILTER_DE$min_frac * ncol(cnt)))
+  vs <- cached(file.path(OUT, sprintf("PCA_region_VST_%s.Rdata", tolower(rg))),
+               key  = list(cohort = COHORT, region = rg, samples = colnames(cnt), filter = FILTER_DE),
+               expr = SummarizedExperiment::assay(DESeq2::vst(DESeq2::DESeqDataSetFromMatrix(
+                 cnt[keep, ], data.frame(row.names = colnames(cnt), x = rep(1, ncol(cnt))), ~ 1), blind = TRUE)))
+  r <- pc_covariate_assoc(vs, dat[[rg]]$clinical, PC_VARS)
+  data.frame(Region = rg, r$table)
+}))
+write_csv_safe(pc_cov, file.path(OUT, "PC_covariate_association.csv"))
+pc_sum <- do.call(rbind, lapply(split(pc_cov, list(pc_cov$Region, pc_cov$covariate), drop = TRUE), function(z)
+  data.frame(Region = z$Region[1], covariate = z$covariate[1], var_expl_pct = round(sum(z$var_explained_pct), 1),
+             PC_max_R2 = z$PC[which.max(z$R2)], max_R2 = round(max(z$R2), 2),
+             n_PC_partial_p01 = sum(z$p_partial < 0.01, na.rm = TRUE))))
+pc_sum <- pc_sum[order(pc_sum$Region, -pc_sum$var_expl_pct), ]
+write_csv_safe(pc_sum, file.path(OUT, "PC_covariate_summary.csv"))
+print(pc_sum, row.names = FALSE)
+pc_cov$covariate <- factor(pc_cov$covariate, levels = rev(PC_VARS))
+p_pcc <- ggplot(pc_cov, aes(factor(PC), covariate, fill = R2)) + geom_tile(colour = "white") +
+  geom_text(aes(label = ifelse(R2 >= 0.05, sprintf("%.2f", R2), "")), size = 2.8) +
+  scale_fill_gradient(low = "white", high = "#B2182B", limits = c(0, 1), name = "R2") +
+  facet_wrap(~ Region) +
+  labs(title = sprintf("%s - variance of PC1-10 explained by each covariate", COHORT),
+       subtitle = "top 500 variable genes, blind VST per region", x = "PC", y = NULL) +
+  theme_minimal(base_size = 11) + theme(panel.grid = element_blank())
+print(p_pcc); save_fig(p_pcc, file.path(PLOTS, "PC_covariate_R2_heatmap.tiff"), width = 10, height = 5)
+```
+
+Share of the top-500-gene variance each covariate accounts for through PC1-10
+(`var_expl_pct` of `PC_covariate_summary.csv`), with the number of samples that have the
+covariate (PMI is incomplete). Univariate R2 summed over PCs: correlated covariates (platform
+and Group in GSE272626) are partly counted twice, so the bars do not add up to a total.
+
+```{r pc-covariate-variance, fig.width=9, fig.height=4}
+## knobs: PCV_W / PCV_H (inches), PCV_BASE (font size)
+PCV_W <- 9; PCV_H <- 4; PCV_BASE <- 11
+pc_n <- unique(pc_cov[, c("Region", "covariate", "n")])
+pv <- merge(pc_sum, pc_n, by = c("Region", "covariate"))
+pv$n_total <- ave(pv$n, pv$Region, FUN = max)
+pv$lab_x <- sprintf("%s\n(n = %d/%d)", pv$covariate, pv$n, pv$n_total)
+pv$lab_x <- stats::reorder(paste(pv$Region, pv$lab_x, sep = "__"), pv$var_expl_pct)
+p_pcv <- ggplot(pv, aes(var_expl_pct, lab_x, fill = covariate %in% c("platform", "Sex", "Group"))) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = sprintf("%.1f%%", var_expl_pct)), hjust = -0.15, size = 3.2) +
+  scale_fill_manual(values = c(`TRUE` = "grey45", `FALSE` = "#B2182B"),
+                    labels = c(`TRUE` = "in DESeq2 design", `FALSE` = "not in design"), name = NULL) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.18))) +
+  scale_y_discrete(labels = function(v) sub("^.*__", "", v)) +
+  facet_wrap(~ Region, scales = "free_y") +
+  labs(title = sprintf("%s - top-gene variance attributable to each covariate", COHORT),
+       subtitle = "sum over PC1-10 of (PC variance share x R2); top 500 variable genes, blind VST per region",
+       x = "% of top-gene variance", y = NULL) +
+  theme_bw(base_size = PCV_BASE) + theme(legend.position = "bottom", plot.title.position = "plot")
+print(p_pcv); save_fig(p_pcv, file.path(PLOTS, "PC_covariate_variance_explained.tiff"), width = PCV_W, height = PCV_H)
+```
+
+# 2. Differential expression per region
+
+```{r de}
+de <- lapply(names(dat), function(rg) {
+  cat(sprintf("\n---- %s / %s ----\n", COHORT, rg))
+  cached(
+    path = file.path(OUT, sprintf("de_%s.Rdata", tolower(rg))),
+    key  = list(cohort = COHORT, region = rg, covars = CFG$covars,
+                extra = EXTRA_COVARS, filter = FILTER_DE, alpha = DESEQ_ALPHA,
+                shrink = SHRINK_LFC, type = SHRINK_TYPE,
+                ## the data itself: a changed sample set / clinical term / count matrix
+                ## must recompute (bug until 2026-09-30: the key held settings only, so a
+                ## changed cohort export silently reloaded the old DESeq2 fit)
+                samples = colnames(dat[[rg]]$counts), lib = unname(colSums(dat[[rg]]$counts)),
+                genes = nrow(dat[[rg]]$counts),
+                clin = dat[[rg]]$clinical[, intersect(c("Sample", "Group", CFG$covars, EXTRA_COVARS),
+                                                      names(dat[[rg]]$clinical)), drop = FALSE]),
+    expr = run_de(dat[[rg]]$counts, dat[[rg]]$clinical,
+                  covars = CFG$covars, cohort_id = COHORT, region = rg))
+})
+names(de) <- names(dat)
+
+for (rg in names(de)) {
+  r <- de[[rg]]$res
+  cat(sprintf("\n%s: %d up, %d down (padj < %.2f, |log2FC| > %.2f)\n", rg,
+              length(sig_genes(r, direction = "up")),
+              length(sig_genes(r, direction = "down")), PADJ_CUT, LFC_CUT))
+  write_csv_safe(r, file.path(OUT, sprintf("DE_results_full_%s.csv", tolower(rg))))
+}
+```
+
+## 2.1 Volcano
+
+```{r volcano, fig.width=11, fig.height=5}
+vdat <- do.call(rbind, lapply(names(de), function(rg) {
+  d <- de[[rg]]$res
+  d$class <- ifelse(is.na(d$padj) | d$padj >= PADJ_CUT | abs(d$log2FoldChange) <= LFC_CUT, "ns",
+             ifelse(d$log2FoldChange > 0, "Up", "Down"))
+  d$region <- rg
+  d[, c("symbol", "log2FoldChange", "padj", "class", "region")]
+}))
+vdat <- vdat[is.finite(vdat$log2FoldChange) & !is.na(vdat$padj), ]
+
+p_v <- ggplot(vdat, aes(log2FoldChange, -log10(padj), colour = class)) +
+  geom_point(size = 0.7, alpha = 0.6) +
+  scale_colour_manual(values = c(Up = PAL_DIRECTION[["Up"]],
+                                 Down = PAL_DIRECTION[["Down"]], ns = "grey80")) +
+  geom_hline(yintercept = -log10(PADJ_CUT), linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = c(-LFC_CUT, LFC_CUT), linetype = "dashed", colour = "grey50") +
+  facet_wrap(~ region) +
+  labs(title = sprintf("%s - ALS vs control", CFG$label),
+       subtitle = sprintf("padj < %.2f & |log2FC| > %.2f; %s",
+                          PADJ_CUT, LFC_CUT,
+                          if (SHRINK_LFC) paste0(SHRINK_TYPE, "-shrunken log2FC")
+                          else "unshrunken MLE log2FC")) +
+  theme_bw(base_size = 11)
+print(p_v)
+save_fig(p_v, file.path(PLOTS, "volcano.tiff"), width = 11, height = 5)
+```
+
+## 2.2 Significant DEGs and matrisome DE statistics per region
+
+```{r deg-lists}
+matri <- read.csv(MATRISOME_CSV, stringsAsFactors = FALSE, fileEncoding = "UTF-8-BOM")
+names(matri) <- gsub("[^A-Za-z0-9]+", "_", names(matri))
+matri_genes  <- unique(matri$Gene_Symbol)
+div <- matri %>% dplyr::select(Gene = Gene_Symbol, Matrisome_Division, Matrisome_Category) %>%
+  dplyr::distinct(Gene, .keep_all = TRUE)
+
+for (rg in names(de)) {
+  r <- de[[rg]]$res
+  s <- r[!is.na(r$padj) & r$padj < PADJ_CUT & abs(r$log2FoldChange) > LFC_CUT, ]
+  s$direction <- ifelse(s$log2FoldChange > 0, "up", "down")
+  write_csv_safe(s, file.path(OUT, sprintf("DEG_padj05_%s.csv", tolower(rg))))
+  ecm <- dplyr::left_join(r[r$symbol %in% matri_genes, ], div, by = c("symbol" = "Gene"))
+  write_csv_safe(ecm, file.path(OUT, sprintf("matrisome_allECMgenes_DEstats_%s.csv", tolower(rg))))
+}
+```
+
+## 2.2b Matrisome volcano per region (discovery cohort only)
+
+Only the Naba matrisome genes tested in each region, one plot per region. Colour = matrisome
+DEG class (same padj and |log2FC| thresholds as 2.1); per direction, the `MV_LABEL_N` DEGs with the
+lowest padj and the `MV_LABEL_N` with the largest |log2FC| are labelled. Knobs: `MV_W`, `MV_H` (inches), `MV_BASE` (font), `MV_LABEL_N`.
+
+```{r volcano-matrisome, fig.width=5.5, fig.height=5}
+if (COHORT != SIGNATURE_FROM) {
+  cat("Matrisome volcano is drawn for", SIGNATURE_FROM, "only.\n")
+} else {
+  MV_W <- 5.5; MV_H <- 5; MV_BASE <- 11; MV_LABEL_N <- 8
+  for (rg in names(de)) {
+    d <- de[[rg]]$res
+    d <- d[d$symbol %in% matri_genes & is.finite(d$log2FoldChange) & !is.na(d$padj), ]
+    d$class <- ifelse(d$padj >= PADJ_CUT | abs(d$log2FoldChange) <= LFC_CUT, "ns",
+               ifelse(d$log2FoldChange > 0, "Up", "Down"))
+    n_up <- sum(d$class == "Up"); n_dn <- sum(d$class == "Down")
+    ## per direction: the MV_LABEL_N lowest padj AND the MV_LABEL_N largest |log2FC| (union)
+    lab <- do.call(rbind, lapply(c("Up", "Down"), function(cl) {
+      x <- d[d$class == cl, ]
+      unique(rbind(utils::head(x[order(x$padj), ], MV_LABEL_N),
+                   utils::head(x[order(-abs(x$log2FoldChange)), ], MV_LABEL_N))) }))
+    p <- ggplot(d, aes(log2FoldChange, -log10(padj), colour = class)) +
+      geom_point(size = 1.1, alpha = 0.7) +
+      scale_colour_manual(values = c(Up = PAL_DIRECTION[["Up"]], Down = PAL_DIRECTION[["Down"]], ns = "grey80"),
+                          labels = c(Up = sprintf("Up (%d)", n_up), Down = sprintf("Down (%d)", n_dn), ns = "ns"),
+                          name = NULL) +
+      geom_hline(yintercept = -log10(PADJ_CUT), linetype = "dashed", colour = "grey50") +
+      geom_vline(xintercept = c(-LFC_CUT, LFC_CUT), linetype = "dashed", colour = "grey50") +
+      ggrepel::geom_text_repel(data = lab, aes(label = symbol), size = 2.8, fontface = "italic",
+                               max.overlaps = Inf, min.segment.length = 0, segment.size = 0.25,
+                               bg.color = "white", bg.r = 0.12, box.padding = 0.3,   # white halo: readable over points
+                               show.legend = FALSE, seed = SEED) +
+      labs(title = sprintf("%s - %s: matrisome genes, ALS vs control", COHORT, rg),
+           subtitle = sprintf("%d matrisome genes tested; padj < %.2f & |log2FC| > %.2f",
+                              nrow(d), PADJ_CUT, LFC_CUT),
+           x = "log2 fold change", y = "-log10(adj. p)") +
+      theme_bw(base_size = MV_BASE) + theme(legend.position = "bottom", plot.title.position = "plot")
+    print(p)
+    save_fig(p, file.path(PLOTS, sprintf("volcano_matrisome_%s.tiff", tolower(rg))), width = MV_W, height = MV_H)
+    write_csv_safe(d, file.path(OUT, sprintf("volcano_matrisome_%s.csv", tolower(rg))))
+  }
+}
+```
+
+## 2.3 DEG concordance -- Cervical vs Lumbar
+
+Spearman / Pearson of log2FC between regions on three gene sets, plus direction agreement
+among genes significant in both regions. `n_sig_both` uses the project DEG definition
+(padj and |log2FC|); the `_padjonly` columns reproduce the old discovery notebook, which
+counted on padj alone.
+
+```{r deg-concordance, fig.width=5, fig.height=5}
+CONC <- file.path(OUT, "DEG_concordance"); dir.create(CONC, showWarnings = FALSE)
+conc <- deg_concordance(lapply(de, `[[`, "res"), matri_genes)
+write_csv_safe(conc$merged,  file.path(CONC, "DEG_concordance_LFC_merged.csv"))
+write_csv_safe(conc$summary, file.path(CONC, "concordance_ALLsets_summary.csv"))
+print(conc$summary, row.names = FALSE)
+for (nm in names(conc$subsets)) {
+  d <- conc$subsets[[nm]]; d <- d[!is.na(d[[conc$xa]]) & !is.na(d[[conc$xb]]), ]
+  if (nrow(d) < 5) next
+  lim <- as.numeric(stats::quantile(abs(c(d[[conc$xa]], d[[conc$xb]])), 0.99, na.rm = TRUE))
+  s <- conc$summary[conc$summary$Set == unique(conc$summary$Set)[match(nm, names(conc$subsets))], ]
+  p <- ggplot(d, aes(.data[[conc$xa]], .data[[conc$xb]])) +
+    geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+    geom_vline(xintercept = 0, colour = "grey70", linewidth = 0.3) +
+    geom_point(alpha = 0.3, size = 1, colour = "#3B4A6B") +
+    geom_smooth(method = "lm", formula = y ~ x, se = FALSE, colour = "#E41A1C", linewidth = 0.6) +
+    coord_equal(xlim = c(-lim, lim), ylim = c(-lim, lim)) +
+    labs(x = "LFC Cervical", y = "LFC Lumbar",
+         title = sprintf("%s - %s\nSpearman rho=%.2f | Pearson r=%.2f | n=%d",
+                         COHORT, s$Set, s$Spearman, s$Pearson, s$n_genes)) +
+    theme_bw(base_size = 11) + theme(plot.title = element_text(size = 10, hjust = 0.5))
+  print(p)
+  save_fig(p, file.path(CONC, sprintf("concordance_%s_scatter.tiff", nm)), width = 5, height = 5)
+}
+```
+
+# 3. Matrisome restriction and the concordant signature
+
+The signature is the set of matrisome genes significant and **same-direction in both regions**.
+The expression rule (>= 10 counts in >= 25% of a region's samples) is applied once, up front, as the
+DESeq2 low-count filter, so the cervical x lumbar concordant overlap *is* the signature (no second filter).
+
+> Cervical n Lumbar overlap is **within-patient consistency, not independent replication**:
+> most donors contribute both a cervical and a lumbar sample, so the intersection largely
+> measures paired-subject reproducibility across cord levels (AUDIT S4).
+
+```{r signature}
+matri <- read.csv(MATRISOME_CSV, stringsAsFactors = FALSE, fileEncoding = "UTF-8-BOM")
+names(matri) <- gsub("[^A-Za-z0-9]+", "_", names(matri))
+matri_genes  <- unique(matri$Gene_Symbol)
+cat(sprintf("Naba matrisome masterlist: %d genes\n", length(matri_genes)))
+
+counts_pooled <- do.call(cbind, lapply(dat, `[[`, "counts"))
+counts_pooled <- counts_pooled[, !duplicated(colnames(counts_pooled)), drop = FALSE]
+
+sig <- concordant_degs(lapply(de, `[[`, "res"), counts_pooled,
+                       restrict_to = matri_genes)   # no second filter: overlap == signature
+
+div <- matri %>% dplyr::select(Gene = Gene_Symbol,
+                               Matrisome_Division, Matrisome_Category) %>%
+  dplyr::distinct(Gene, .keep_all = TRUE)
+sig_tab <- dplyr::left_join(sig$table, div, by = "Gene")
+write_csv_safe(sig_tab, file.path(OUT, "matrisome_concordant_signature.csv"))
+
+cat(sprintf("\nSignature: %d genes (%d up, %d down)\n", nrow(sig_tab),
+            sum(sig_tab$Direction == "Up"), sum(sig_tab$Direction == "Down")))
+cat(sprintf("Effect sizes: mean |log2FC| = %.2f; range %.2f to %.2f\n",
+            mean(abs(sig_tab$mean_log2FC), na.rm = TRUE),
+            min(sig_tab$mean_log2FC, na.rm = TRUE),
+            max(sig_tab$mean_log2FC, na.rm = TRUE)))
+```
+
+## 3.1 Composition of the signature
+
+Descriptive only: what the signature is made of. Whether a category is *over-represented*
+relative to the measured matrisome is a different question, answered by the ORA backgrounds
+in stage 2.
+
+```{r composition, fig.width=8, fig.height=5}
+cmp <- sig_tab
+cmp$Matrisome_Division <- ifelse(is.na(cmp$Matrisome_Division) | cmp$Matrisome_Division == "",
+                                 "Unassigned", cmp$Matrisome_Division)
+cmp$Matrisome_Category <- ifelse(is.na(cmp$Matrisome_Category) | cmp$Matrisome_Category == "",
+                                 "Unassigned", cmp$Matrisome_Category)
+cmp$Direction <- factor(cmp$Direction, levels = c("Up", "Down"))
+
+mk_tab <- function(x, lab) {
+  df <- as.data.frame.matrix(table(x, cmp$Direction))
+  for (cn in c("Up", "Down")) if (!cn %in% names(df)) df[[cn]] <- 0L
+  df <- df[, c("Up", "Down"), drop = FALSE]
+  df$Total <- df$Up + df$Down
+  df$Pct   <- round(100 * df$Total / sum(df$Total), 1)
+  df[[lab]] <- rownames(df)
+  df[order(-df$Total), c(lab, "Up", "Down", "Total", "Pct")]
+}
+div_tab <- mk_tab(cmp$Matrisome_Division, "Matrisome_Division")
+cat_tab <- mk_tab(cmp$Matrisome_Category, "Matrisome_Category")
+cat("\n-- by division --\n");  print(div_tab, row.names = FALSE)
+cat("\n-- by category --\n");  print(cat_tab, row.names = FALSE)
+write_csv_safe(div_tab, file.path(OUT, "signature_counts_byDivision.csv"))
+write_csv_safe(cat_tab, file.path(OUT, "signature_counts_byCategory.csv"))
+
+pd <- cmp %>% dplyr::count(Matrisome_Division, Matrisome_Category, Direction, name = "n")
+pd$Matrisome_Category <- factor(pd$Matrisome_Category,
+                                levels = cat_tab$Matrisome_Category[order(cat_tab$Total)])
+p_c <- ggplot(pd, aes(n, Matrisome_Category, fill = Direction)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = n), position = position_stack(vjust = 0.5), size = 3, colour = "white") +
+  scale_fill_manual(values = PAL_DIRECTION[c("Up", "Down")]) +
+  facet_grid(Matrisome_Division ~ ., scales = "free_y", space = "free_y") +
+  labs(title = sprintf("%s - concordant matrisome signature composition", CFG$label),
+       subtitle = sprintf("%d genes (%d up, %d down)", nrow(cmp),
+                          sum(cmp$Direction == "Up"), sum(cmp$Direction == "Down")),
+       x = "genes", y = NULL) +
+  theme_bw(base_size = 11) +
+  theme(strip.text.y = element_text(angle = 0), legend.position = "top")
+print(p_c)
+save_fig(p_c, file.path(PLOTS, "signature_composition.tiff"), width = 8, height = 5)
+```
+
+## 3.2 Per-region matrisome DEGs, provenance and robustness
+
+```{r overlap-extras, fig.width=10, fig.height=5.5}
+reg_tab <- lapply(names(de), function(rg) matrisome_region_degs(de[[rg]]$res, matri_genes, rg))
+names(reg_tab) <- names(de)
+write_csv_safe(dplyr::arrange(do.call(rbind, reg_tab), Direction, Gene, Region),
+               file.path(OUT, "matrisome_DEG_cervical_lumbar.csv"))
+wide <- Reduce(function(a, b) dplyr::full_join(a, b, by = "Gene"), lapply(names(reg_tab), function(rg) {
+  d <- reg_tab[[rg]][, c("Gene", "log2FoldChange", "padj", "Direction")]
+  names(d)[-1] <- paste0(rg, c("_log2FC", "_padj", "_Direction")); d }))
+write_csv_safe(wide[order(wide$Gene), ], file.path(OUT, "matrisome_DEG_cervical_lumbar_wide.csv"))
+
+## the full concordant set; with the single up-front expression rule it equals the signature
+allconc <- dplyr::left_join(
+  data.frame(Direction = rep(c("Up", "Down"), c(length(sig$raw_up), length(sig$raw_down))),
+             Gene = c(sig$raw_up, sig$raw_down)), div, by = "Gene")
+write_csv_safe(allconc, file.path(OUT, "matrisome_DEG_cervical_lumbar_overlap_allconcordant.csv"))
+stopifnot(setequal(allconc$Gene, sig_tab$Gene))   # overlap == signature, by construction
+
+## Venn of the per-region matrisome DEGs (same sets as the overlap and the signature)
+vset <- function(dirn) lapply(reg_tab, function(t) t$Gene[t$Direction == dirn])
+make_venn <- function(sets, ttl, hi) {
+  a <- length(setdiff(sets[[1]], sets[[2]])); b <- length(setdiff(sets[[2]], sets[[1]]))
+  ab <- length(intersect(sets[[1]], sets[[2]])); tot <- a + b + ab
+  fmt <- function(x) sprintf("%d (%.0f%%)", x, 100 * x / tot)
+  ggVennDiagram::ggVennDiagram(setNames(sets, paste(names(sets), "SC")), label = "none",
+                               set_size = 5, edge_size = 0.6) +
+    scale_fill_gradient(low = "white", high = hi) +
+    scale_x_continuous(expand = expansion(mult = 0.4)) +
+    scale_y_continuous(expand = expansion(mult = 0.2)) +
+    labs(title = ttl, caption = sprintf("Cervical only: %s    Overlap: %s    Lumbar only: %s",
+                                        fmt(a), fmt(ab), fmt(b))) +
+    coord_equal(clip = "off") +
+    theme(legend.position = "none", plot.title = element_text(hjust = 0.5, face = "bold"),
+          plot.caption = element_text(hjust = 0.5))
+}
+if (have[["ggVennDiagram"]] && have[["patchwork"]]) {
+  thr <- sprintf("padj < %.2f & |log2FC| > %.1f", PADJ_CUT, LFC_CUT)
+  p_venn <- patchwork::wrap_plots(
+    make_venn(vset("Up"),   paste0("Matrisome UP in ALS\n", thr),   "#E8A0A0"),
+    make_venn(vset("Down"), paste0("Matrisome DOWN in ALS\n", thr), "#9EC9E2"))
+  print(p_venn)
+  save_fig(p_venn, file.path(PLOTS, "matrisome_DEG_cervical_lumbar_venn.tiff"), width = 10, height = 5.5)
+}
+
+## |log2FC| threshold sweep (padj fixed; NOT expression-filtered, as in B)
+sw <- overlap_lfc_sweep(lapply(de, `[[`, "res"), matri_genes)
+print(sw$summary, row.names = FALSE)
+write_csv_safe(sw$summary, file.path(OUT, "matrisome_overlap_LFCthresholds.csv"))
+write_csv_safe(sw$genes,   file.path(OUT, "matrisome_overlap_genes_by_LFCthreshold.csv"))
+thr_long <- tidyr::pivot_longer(sw$summary[, c("log2FC_threshold", "Overlap_Up", "Overlap_Down")],
+                                -log2FC_threshold, names_to = "Direction", values_to = "n")
+thr_long$Direction <- sub("Overlap_", "", thr_long$Direction)
+thr_long$log2FC_threshold <- factor(thr_long$log2FC_threshold)
+p_thr <- ggplot(thr_long, aes(log2FC_threshold, n, fill = Direction)) +
+  geom_col(position = position_dodge(0.7), width = 0.6) +
+  geom_text(aes(label = n), position = position_dodge(0.7), vjust = -0.3, size = 3) +
+  scale_fill_manual(values = PAL_DIRECTION[c("Up", "Down")]) +
+  labs(title = sprintf("%s - cervical & lumbar matrisome DEG overlap vs |log2FC| threshold", COHORT),
+       x = "|log2FC| threshold", y = "overlapping genes") + theme_bw(base_size = 12)
+print(p_thr)
+save_fig(p_thr, file.path(PLOTS, "matrisome_overlap_LFCthresholds.tiff"), width = 7, height = 5)
+```
+
+## 3.3 All-gene concordant DEGs (query set for the TF regulon ORA, stage 5)
+
+Non-matrisome analogue of the signature: significant (padj and |log2FC|) and same-direction in
+both regions (same DESeq2 expression rule, no extra filter).
+
+```{r allgene-overlap}
+ag_up   <- Reduce(intersect, lapply(de, function(x) sig_genes(x$res, direction = "up")))
+ag_down <- Reduce(intersect, lapply(de, function(x) sig_genes(x$res, direction = "down")))
+allgene <- rbind(data.frame(Direction = "Up",   Gene = sort(unique(ag_up))),
+                 data.frame(Direction = "Down", Gene = sort(unique(ag_down))))
+write_csv_safe(allgene, file.path(OUT, "allgene_DEG_cervical_lumbar_overlap.csv"))
+cat(sprintf("All-gene concordant DEGs: %d up + %d down\n", length(ag_up), length(ag_down)))
+```
+
+# 4. Sample accounting
+
+CONSORT-style reconciliation of every sample removed in this stage (AUDIT Q3). Filters
+applied upstream in `1.0` are reported there.
+
+```{r ledger}
+led <- ledger_table()
+if (is.null(led)) cat("(no samples removed in this stage)\n") else {
+  print(led, row.names = FALSE)
+  write_csv_safe(led, file.path(OUT, "sample_accounting.csv"))
+}
+```
+
+# 5. Sensitivity runs vs the primary signature
+
+Shown in the primary run only, for every sensitivity run of this cohort found under
+`results/<cohort>/` (covariate-adjusted `adj_*`, donor-excluded `excl_*`; see `EXTRA_COVARS` /
+`EXCLUDE_SUBJECTS` in `R/config.R`). Those are rendered separately (stage 1 only), e.g.
+`EXTRA_COVARS=RIN,age_at_death` or `EXCLUDE_SUBJECTS=NEUAG831KFQ`. For each: the run's own
+concordant signature against this one, and how the primary signature genes fare in its DE
+tables (same direction and padj < 0.05, with / without the |log2FC| cut).
+
+```{r sensitivity}
+sens_dirs <- setdiff(list.dirs(file.path(DIR_RESULTS, COHORT), recursive = FALSE, full.names = FALSE), "primary")
+sens_dirs <- sens_dirs[file.exists(file.path(DIR_RESULTS, COHORT, sens_dirs, "de", "matrisome_concordant_signature.csv"))]
+if (RESULT_TAG != "primary" || !length(sens_dirs)) {
+  cat("No sensitivity runs to compare (or this is itself a sensitivity run).\n")
+} else {
+  sgn <- ifelse(sig_tab$Direction == "Up", 1, -1)
+  sens <- do.call(rbind, lapply(sens_dirs, function(sd) {
+    p  <- file.path(DIR_RESULTS, COHORT, sd, "de")
+    s2 <- read.csv(file.path(p, "matrisome_concordant_signature.csv"), stringsAsFactors = FALSE)
+    rr <- lapply(c(cervical = "cervical", lumbar = "lumbar"), function(rg) {
+      d <- read.csv(file.path(p, sprintf("DE_results_full_%s.csv", rg)), stringsAsFactors = FALSE)
+      d[match(sig_tab$Gene, d$symbol), ] })
+    ok <- function(d, lfc = 0) !is.na(d$padj) & d$padj < PADJ_CUT & sign(d$log2FoldChange) == sgn & abs(d$log2FoldChange) > lfc
+    m  <- merge(sig_tab[, c("Gene", "Direction")], s2[, c("Gene", "Direction")], by = "Gene")
+    data.frame(run = sd, n_signature = nrow(s2), n_up = sum(s2$Direction == "Up"), n_down = sum(s2$Direction == "Down"),
+               shared_with_primary = nrow(m), lost = nrow(sig_tab) - nrow(m), gained = nrow(s2) - nrow(m),
+               direction_flips = sum(m$Direction.x != m$Direction.y),
+               primary_padj_sameDir_cervical = sum(ok(rr$cervical)), primary_padj_sameDir_lumbar = sum(ok(rr$lumbar)),
+               primary_padj_sameDir_both = sum(ok(rr$cervical) & ok(rr$lumbar)),
+               primary_full_rule_both = sum(ok(rr$cervical, LFC_CUT) & ok(rr$lumbar, LFC_CUT)),
+               lfc_r_cervical = round(stats::cor(sig_tab[[grep("^Cervical_log2FC$", names(sig_tab))]], rr$cervical$log2FoldChange, use = "complete.obs"), 3),
+               lfc_r_lumbar   = round(stats::cor(sig_tab[[grep("^Lumbar_log2FC$", names(sig_tab))]],   rr$lumbar$log2FoldChange,   use = "complete.obs"), 3),
+               lost_genes = paste(setdiff(sig_tab$Gene, s2$Gene), collapse = ", "),
+               gained_genes = paste(setdiff(s2$Gene, sig_tab$Gene), collapse = ", "))
+  }))
+  write_csv_safe(sens, file.path(OUT, "sensitivity_vs_primary_signature.csv"))
+  print(sens[, setdiff(names(sens), c("lost_genes", "gained_genes"))], row.names = FALSE)
+}
+```
+
+# 6. Exports for downstream stages
+
+```{r export}
+## `de` carries the dds objects (needed by later stages for VST / PCA); `signature`
+## is THIS cohort's concordant matrisome set -- the analysis signature is read via
+## load_signature(), which always returns the discovery cohort's.
+saveRDS(list(cohort = COHORT, de = de, signature = sig_tab,
+             signature_allconcordant = allconc, allgene_overlap = allgene,
+             concordance = conc$summary, matrisome = matri,
+             design = vapply(de, `[[`, character(1), "design")),
+        file.path(OUT, "de_stage.rds"))
+cat("Wrote de_stage.rds - consumed by stages 2-5.\n")
+sessionInfo()
+```

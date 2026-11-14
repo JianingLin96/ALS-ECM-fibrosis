@@ -1,0 +1,28 @@
+## configs/GSE135539.yml
+## Mouse SOD1 G37R with batch effect. Design includes Batch.
+
+gse_id:           GSE135539
+platform:         rnaseq
+organism:         mouse
+contrast_label:   "SOD1 lumbar vs WT lumbar"
+
+design:           "~ Batch + Group"
+reference_level:  WT_lumbar_none
+contrast:         [Group, SOD1_lumbar_none, WT_lumbar_none]
+min_count:        10
+min_frac:         0.10   # >= min_count in >= 10% of samples (min 3); was a fixed min_samples (2026-10-01)
+transform:        rlog
+batch_col:        Batch           # ComBat-correct using this column
+
+lfc_cutoff:       0.263
+padj_cutoff:      0.05
+
+go_ontology:      "ALL"
+gsea_pvalue_cutoff: 0.25
+gsea_term_filter: "extracellular matrix"
+gsea_qvalue_thresh: 0.01
+matrisome_file:   "reference/Mm_Matrisome_Masterlist.csv"
+
+pca_color_by:     Group
+extra_pca_by:     [Batch, Tissue]
+umap_n_neighbors: ~

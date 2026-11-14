@@ -1,0 +1,462 @@
+---
+title: "2. Functional enrichment"
+subtitle: "`r params$cohort`"
+date: "`r Sys.Date()`"
+params:
+  cohort: "GSE153960"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+```{r init}
+source("R/packages.R"); source("R/config.R"); source("R/io.R"); source("R/de.R")
+source("R/enrichment.R"); source(file.path(DIR_ROOT_R, "figures.R"))
+set.seed(SEED)
+
+COHORT <- params$cohort
+CFG    <- cohort_cfg(COHORT)
+OUT    <- out_dir(COHORT, "enrichment")
+PLOTS  <- file.path(OUT, "plots"); dir.create(PLOTS, showWarnings = FALSE)
+pkg_report(); config_report()
+check_inputs(c(de_stage = stage_file(COHORT, "de")))
+
+DE     <- load_stage(COHORT, "de")
+matri  <- DE$matrisome
+MS     <- matrisome_sets(matri)
+div    <- matri %>% dplyr::select(Gene = Gene_Symbol, Matrisome_Division, Matrisome_Category) %>%
+  dplyr::distinct(Gene, .keep_all = TRUE)
+cat(sprintf("Matrisome sets: whole=%d, core=%d, associated=%d\n",
+            length(MS$Whole), length(MS$Core), length(MS$Associated)))
+```
+
+# 1. GSEA per region -- GO, KEGG, matrisome
+
+One GSEA per region on the **unshrunken Wald statistic** (stage 1 `ranked_list()`): GO
+(`gseGO`, ALL ontologies), KEGG (`gseKEGG`), and the three matrisome sets (whole / core /
+associated, each run separately). General GO is additionally redundancy-reduced
+(GOSemSim Wang, cutoff `r GO_SIMPLIFY$cutoff`) for the dotplot; the ECM-term layer and the full
+tables use the unreduced result. Every permutation call is seeded (`SEED`), so the result does
+not depend on chunk order or caching.
+
+> KEGG is a live API -- results depend on the knit date printed above.
+
+```{r gsea, results='asis'}
+gsea <- cached(
+  file.path(OUT, "gsea_all_regions.Rdata"),
+  key  = list(cohort = COHORT, params = GSEA_PARAMS, simplify = GO_SIMPLIFY, seed = SEED,
+              ranked = lapply(DE$de, function(x) ranked_list(x$res))),
+  expr = lapply(names(DE$de), function(rg) {
+    message("GSEA: ", rg)
+    rk  <- ranked_list(DE$de[[rg]]$res)
+    go  <- run_gse_go(rk)
+    list(go = go, go_s = simplify_go_all(go, keytype = "SYMBOL"),
+         kegg = run_gse_kegg(build_entrez_ranked(DE$de[[rg]]$res)),
+         matri = lapply(names(MS), function(s)
+           run_matri_gsea(data.frame(term = paste0("Matrisome_", tolower(s)), gene = MS[[s]]), rk)) |>
+           stats::setNames(names(MS)),
+         overlay = run_matri_gsea(do.call(rbind, lapply(names(MS), function(s)
+           data.frame(term = paste0("Matrisome_", tolower(s)), gene = MS[[s]]))), rk))
+  }) |> stats::setNames(names(DE$de)))
+
+gsea_summary <- list()
+for (rg in names(gsea)) {
+  cat(sprintf("\n\n## %s\n\n", rg))
+  G   <- gsea[[rg]]; RO <- file.path(OUT, rg); RP <- file.path(RO, "plots")
+  dir.create(RP, recursive = TRUE, showWarnings = FALSE)
+  wr  <- function(obj, fn) if (!is.null(obj) && nrow(as.data.frame(obj)))
+    write_csv_safe(as.data.frame(obj), file.path(RO, fn))
+  wr(G$go,   "GSEA_GO_ALL.csv"); wr(G$go_s, "GSEA_GO_ALL_simplified.csv")
+  wr(G$kegg, "GSEA_KEGG_ALL.csv")
+  for (s in names(MS)) wr(G$matri[[s]], sprintf("GSEA_matrisome_%s.csv", tolower(s)))
+  wr(G$overlay, "GSEA_matrisome_overlay.csv")
+
+  for (x in list(list(G$go_s, "GO GSEA (ALL, redundancy-reduced)", "GSEA_GO_dotplot.tiff"),
+                 list(G$kegg, "KEGG GSEA", "GSEA_KEGG_dotplot.tiff"))) {
+    if (is.null(x[[1]]) || !nrow(as.data.frame(x[[1]]))) next
+    p <- enrichplot::dotplot(x[[1]], showCategory = 15) +
+      ggtitle(sprintf("%s %s - %s", COHORT, rg, x[[2]])) +
+      theme(plot.title = element_text(face = "bold", size = 10))
+    print(p); save_fig(p, file.path(RP, x[[3]]), width = 8, height = 7)
+  }
+
+  ## ECM layer: GO terms matching the pattern, from the FULL result
+  if (!is.null(G$go) && nrow(as.data.frame(G$go))) {
+    go_df <- as.data.frame(G$go)
+    ecm <- go_df[stringr::str_detect(go_df$Description, ECM_TERM_PATTERN), , drop = FALSE]
+    if (nrow(ecm)) {
+      write_csv_safe(ecm, file.path(RO, "GSEA_GO_ECMterms.csv"))
+      sel <- ecm_terms_for_plot(go_df)
+      p <- enrichplot::gseaplot2(G$go, geneSetID = sel$ID, base_size = 8, rel_heights = c(5, 1, 1),
+                                 ES_geom = "line", pvalue_table = TRUE,
+                                 title = sprintf("%s %s - GO '%s' GSEA", COHORT, rg, ECM_TERM_PATTERN))
+      print(p); save_fig(p, file.path(RP, "GSEA_GO_ECMterms.tiff"), width = 14, height = 6)
+    }
+  }
+  if (!is.null(G$overlay) && nrow(as.data.frame(G$overlay))) {
+    ids <- as.data.frame(G$overlay)$ID
+    pal <- c(Matrisome_whole = "#000000", Matrisome_core = "#E64B35", Matrisome_associated = "#4DBBD5")
+    p <- enrichplot::gseaplot2(G$overlay, geneSetID = ids, color = unname(pal[ids]), pvalue_table = TRUE,
+                               title = sprintf("%s %s - matrisome GSEA (whole / core / associated)", COHORT, rg))
+    print(p); save_fig(p, file.path(RP, "GSEA_matrisome_overlay.tiff"), width = 9, height = 6)
+  }
+  gsea_summary[[rg]] <- do.call(rbind, lapply(names(MS), function(s) gsea_row(G$matri[[s]], s, rg)))
+}
+```
+
+## 1.1 Matrisome NES summary
+
+```{r nes-summary, fig.width=9, fig.height=5}
+gsea_df <- do.call(rbind, gsea_summary)
+gsea_df$Sig <- factor(dplyr::case_when(is.na(gsea_df$p.adjust) ~ "NA",
+                                       gsea_df$p.adjust < 0.05 ~ "p.adj < 0.05",
+                                       gsea_df$p.adjust < 0.25 ~ "p.adj 0.05-0.25",
+                                       TRUE ~ "NS"),
+                      levels = c("p.adj < 0.05", "p.adj 0.05-0.25", "NS", "NA"))
+gsea_df$Subset <- factor(gsea_df$Subset, levels = names(MS))
+write_csv_safe(gsea_df, file.path(OUT, "GSEA_matrisome_NES_summary.csv"))
+dd <- gsea_df[!is.na(gsea_df$NES), ]
+p_nes <- ggplot(dd, aes(Region, NES, fill = Sig)) +
+  geom_col(width = 0.65, colour = "white", linewidth = 0.3) +
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  geom_text(aes(label = paste0("p=", formatC(p.adjust, format = "e", digits = 2)),
+                vjust = ifelse(NES >= 0, -0.4, 1.2)), size = 2.5, colour = "grey30") +
+  facet_wrap(~ Subset, ncol = 3) +
+  scale_fill_manual(values = c("p.adj < 0.05" = "#E41A1C", "p.adj 0.05-0.25" = "#FF7F00",
+                               "NS" = "#AAAAAA", "NA" = "#DDDDDD"), name = "p.adjust") +
+  labs(title = sprintf("%s - matrisome GSEA NES", COHORT), x = NULL, y = "NES") +
+  theme_bw(base_size = 12) + theme(panel.grid.major.x = element_blank())
+print(p_nes)
+save_fig(p_nes, file.path(PLOTS, "GSEA_matrisome_NES_barplot.tiff"), width = 9, height = 5)
+```
+
+## 1.2 Combined dotplot -- GO 'extracellular matrix' terms + matrisome sets
+
+ECM GO terms enter if `p.adjust < ECM_DOT_PADJ` in at least one region (top `ECM_DOT_TOP` by
+minimum p.adjust); matrisome sets are always shown. (The two-cohort version of this figure is
+built once in stage 6.)
+
+```{r combined-dotplot, fig.width=9, fig.height=6}
+go_all <- lapply(gsea, function(G) if (is.null(G$go)) NULL else as.data.frame(G$go))
+hits <- do.call(rbind, lapply(names(go_all), function(rg) {
+  d <- go_all[[rg]]; if (is.null(d)) return(NULL)
+  d[stringr::str_detect(d$Description, stringr::regex(ECM_TERM_PATTERN, ignore_case = TRUE)) &
+      !is.na(d$p.adjust) & d$p.adjust < ECM_DOT_PADJ, c("Description", "p.adjust")]
+}))
+keep_terms <- if (is.null(hits) || !nrow(hits)) character(0) else
+  hits %>% dplyr::group_by(Description) %>% dplyr::summarise(p = min(p.adjust), .groups = "drop") %>%
+  dplyr::arrange(p) %>% utils::head(ECM_DOT_TOP) %>% dplyr::pull(Description)
+go_long <- do.call(rbind, lapply(names(go_all), function(rg) {
+  d <- go_all[[rg]]; if (is.null(d)) return(NULL)
+  d <- d[d$Description %in% keep_terms, ]
+  if (!nrow(d)) return(NULL)
+  data.frame(Region = rg, Layer = "GO: extracellular matrix", Term = d$Description,
+             NES = d$NES, p.adjust = d$p.adjust)
+}))
+dot_df <- dplyr::bind_rows(go_long, data.frame(Region = gsea_df$Region, Layer = "Matrisome",
+                                               Term = paste0("Matrisome: ", gsea_df$Subset),
+                                               NES = gsea_df$NES, p.adjust = gsea_df$p.adjust))
+dot_df <- dot_df[!is.na(dot_df$NES), ]
+dot_df$neglog10padj <- -log10(pmax(dot_df$p.adjust, 1e-10))
+dot_df$Cohort <- COHORT
+write_csv_safe(dot_df, file.path(OUT, "GSEA_combined_GO_matrisome_dotplot.csv"))
+p_dot <- ggplot(dot_df, aes(Region, Term)) +
+  geom_point(aes(size = neglog10padj, colour = NES)) +
+  scale_colour_gradient2(low = "#2166AC", mid = "grey90", high = "#B2182B", midpoint = 0) +
+  scale_size_continuous(range = c(1.5, 7), name = "-log10(p.adjust)") +
+  facet_grid(Layer ~ ., scales = "free_y", space = "free_y") +
+  labs(title = sprintf("%s - GO '%s' (p.adj<%.2f) + matrisome GSEA", COHORT, ECM_TERM_PATTERN, ECM_DOT_PADJ),
+       x = NULL, y = NULL) +
+  theme_bw(base_size = 12) +
+  theme(strip.text.y = element_text(angle = 0, face = "bold"), panel.grid.minor = element_blank())
+print(p_dot)
+save_fig(p_dot, file.path(PLOTS, "GSEA_combined_GO_matrisome_dotplot.tiff"), width = 9, height = 6)
+```
+
+# 2. ORA of this cohort's concordant matrisome DEGs
+
+The query is **this cohort's own** cervical-and-lumbar concordant matrisome set from stage 1
+(for GSE153960 that is the 142-gene analysis signature; for GSE272626 its own, smaller set).
+Up and down are tested separately under two backgrounds (sec.2.1) and, split by matrisome
+division, under three (sec.2.2):
+
+* `genomeBG` -- all DE-tested genes; generic ECM terms are significant by construction.
+* `matrisomeBG` -- measured matrisome only; matrisome-wide enrichment cancels.
+* `divisionBG` -- measured genes of the query's own division; removes the subset artefact.
+
+```{r ora-setup}
+ov       <- DE$signature
+DEG_up   <- unique(ov$Gene[ov$Direction == "Up"])
+DEG_down <- unique(ov$Gene[ov$Direction == "Down"])
+bg_syms  <- unique(unlist(lapply(DE$de, function(x) x$res$symbol)))
+bg_syms  <- bg_syms[!is.na(bg_syms) & bg_syms != ""]
+DIVS     <- c("Core matrisome", "Matrisome-associated")
+BG_SYMS  <- list(genomeBG    = function(dv) bg_syms,
+                 matrisomeBG = function(dv) intersect(MS$Whole, bg_syms),
+                 divisionBG  = function(dv) intersect(if (identical(dv, DIVS[1])) MS$Core else MS$Associated, bg_syms))
+cat(sprintf("Query: %d up, %d down | genomeBG %d | matrisomeBG %d | divisionBG %d core / %d assoc\n",
+            length(DEG_up), length(DEG_down), length(bg_syms), length(BG_SYMS$matrisomeBG()),
+            length(BG_SYMS$divisionBG(DIVS[1])), length(BG_SYMS$divisionBG(DIVS[2]))))
+```
+
+## 2.1 Up / down ORA (GO + KEGG), two backgrounds
+
+```{r ora-updown, fig.width=7, fig.height=6}
+ORA_BG2 <- c("genomeBG", "matrisomeBG")
+ora_res <- cached(
+  file.path(OUT, "ORA_updown_2BG.Rdata"),
+  key  = list(up = sort(DEG_up), down = sort(DEG_down), bg = sort(bg_syms), cut = ORA_CUT),
+  expr = lapply(stats::setNames(ORA_BG2, ORA_BG2), function(bg) {
+    uni <- to_entrez(BG_SYMS[[bg]](NULL))
+    list(up = run_ora(DEG_up, uni), down = run_ora(DEG_down, uni))
+  }))
+ora_plotobj <- cached(
+  file.path(OUT, "ORA_updown_2BG_simplifiedGO.Rdata"),
+  key  = list(up = sort(DEG_up), down = sort(DEG_down), bg = sort(bg_syms), simplify = GO_SIMPLIFY),
+  expr = {
+    po <- list()
+    for (bg in names(ora_res)) for (dr in c("up", "down")) for (db in c("GO", "KEGG")) {
+      obj <- ora_res[[bg]][[dr]][[db]]
+      if (is.null(obj) || !nrow(as.data.frame(obj))) next
+      po[[paste(bg, dr, db, sep = "|")]] <- if (db == "GO") simplify_go_all(obj, keytype = "ENTREZID") else obj
+    }
+    po
+  })
+
+for (bg in names(ora_res)) for (dr in c("up", "down")) for (db in c("GO", "KEGG")) {
+  obj <- ora_res[[bg]][[dr]][[db]]
+  if (is.null(obj) || !nrow(as.data.frame(obj))) { cat(sprintf("ORA %s %s %s: no terms\n", db, dr, bg)); next }
+  write_csv_safe(add_fold_enrichment(as.data.frame(obj)), file.path(OUT, sprintf("ORA_%s_%s_%s.csv", db, dr, bg)))
+  po <- ora_plotobj[[paste(bg, dr, db, sep = "|")]]
+  if (db == "GO") write_csv_safe(add_fold_enrichment(as.data.frame(po)),
+                                 file.path(OUT, sprintf("ORA_%s_%s_%s_simplified.csv", db, dr, bg)))
+}
+
+for (bg in names(ora_res)) for (db in c("GO", "KEGG")) {
+  d <- updown_bar_data(list(up = ora_plotobj[[paste(bg, "up", db, sep = "|")]],
+                            down = ora_plotobj[[paste(bg, "down", db, sep = "|")]]), TOP_TERMS$updown)
+  if (is.null(d)) { cat(sprintf("combined %s (%s): no terms\n", db, bg)); next }
+  write_csv_safe(d, file.path(OUT, sprintf("ORA_%s_combined_top%d_%s.csv", db, TOP_TERMS$updown, bg)))
+  d$grp <- factor(d$direction, levels = c("up", "down"))
+  p <- diverging_bar(d, "grp", pal_low = c(GRAD_UP[["low"]], GRAD_DOWN[["low"]]),
+                     pal_high = c(GRAD_UP[["high"]], GRAD_DOWN[["high"]]),
+                     labels = c("UP\n-log10(adj.p)", "DOWN\n-log10(adj.p)"),
+                     title = sprintf("%s - %s ORA of concordant matrisome DEGs (%s)", COHORT, db, bg),
+                     subtitle = sprintf("top %d per direction; background = %s%s", TOP_TERMS$updown,
+                                        bg_label(bg), if (db == "GO") "; GO redundancy-reduced" else ""),
+                     wrap = 24)+
+        theme(axis.text.y = element_text(size = 9, lineheight = 0.9), 
+        plot.title = element_text(size = 8), plot.subtitle = element_text(size = 8))
+  axis_report(p, d, sprintf("combined %s (%s)", db, bg))
+  print(p)
+  save_fig(p, file.path(PLOTS, sprintf("ORA_%s_combined_barplot_top%d_%s.tiff", db, TOP_TERMS$updown, bg)),
+           width = 5, height = 6)
+}
+
+for (dr in c("up", "down")) {
+  g <- ora_res$genomeBG[[dr]]$GO; m <- ora_res$matrisomeBG[[dr]]$GO
+  if (is.null(g) || is.null(m)) next
+  cmp <- merge(as.data.frame(g)[, c("ID", "Description", "p.adjust")],
+               as.data.frame(m)[, c("ID", "p.adjust")], by = "ID", all = TRUE,
+               suffixes = c("_genome", "_matrisome"))
+  cmp$status <- ifelse(is.na(cmp$p.adjust_matrisome), "genome only",
+                ifelse(is.na(cmp$p.adjust_genome), "matrisome only", "both"))
+  write_csv_safe(cmp[order(cmp$status, cmp$p.adjust_genome), ],
+                 file.path(OUT, sprintf("ORA_GO_%s_backgroundComparison.csv", dr)))
+}
+```
+
+## 2.1b Direction-agnostic ORA -- the whole signature, up and down together
+
+Reviewer point: the up / down split can miss a process whose genes move in **both**
+directions (each half too small to reach significance). Here the whole analysis signature
+(up + down together) is one query, GO + KEGG, under the same two backgrounds. Each term
+carries its number of up and down genes; `found_in_split` says whether 2.1 already found it
+(`up`, `down`, `both`) or only the combined query does (`combined only` = a mixed-direction or
+underpowered process). Run in the discovery cohort only, where this cohort's concordant set
+*is* the analysis signature.
+
+```{r ora-combined, fig.width=7, fig.height=5}
+if (COHORT != SIGNATURE_FROM) {
+  cat("Combined ORA runs in", SIGNATURE_FROM, "only (query = the analysis signature).\n")
+} else {
+  DEG_all <- c(DEG_up, DEG_down)
+  ora_comb <- cached(
+    file.path(OUT, "ORA_combined_2BG.Rdata"),
+    key  = list(all = sort(DEG_all), bg = sort(bg_syms), cut = ORA_CUT),
+    expr = lapply(stats::setNames(ORA_BG2, ORA_BG2), function(bg) run_ora(DEG_all, to_entrez(BG_SYMS[[bg]](NULL)))))
+  split_ids <- function(bg, db, dr) { o <- ora_res[[bg]][[dr]][[db]]; if (is.null(o)) character(0) else as.data.frame(o)$ID }
+  ## bind_rows, not rbind: GO tables carry ONTOLOGY, KEGG tables category / subcategory
+  comb_tab <- dplyr::bind_rows(lapply(names(ora_comb), function(bg) dplyr::bind_rows(lapply(c("GO", "KEGG"), function(db) {
+    o <- ora_comb[[bg]][[db]]; if (is.null(o)) return(NULL)
+    d <- add_fold_enrichment(as.data.frame(o)); if (!nrow(d)) return(NULL)
+    gs <- strsplit(d$geneID, "/")
+    d$n_up   <- vapply(gs, function(g) sum(g %in% DEG_up), integer(1))
+    d$n_down <- vapply(gs, function(g) sum(g %in% DEG_down), integer(1))
+    d$pct_up <- round(100 * d$n_up / (d$n_up + d$n_down))
+    d$up_genes   <- vapply(gs, function(g) paste(g[g %in% DEG_up], collapse = "/"), "")
+    d$down_genes <- vapply(gs, function(g) paste(g[g %in% DEG_down], collapse = "/"), "")
+    iu <- d$ID %in% split_ids(bg, db, "up"); id <- d$ID %in% split_ids(bg, db, "down")
+    d$found_in_split <- ifelse(iu & id, "both", ifelse(iu, "up", ifelse(id, "down", "combined only")))
+    data.frame(background = bg, database = db, d, stringsAsFactors = FALSE) }))))
+  if (is.null(comb_tab) || !nrow(comb_tab)) cat("Combined ORA: no terms\n") else {
+    comb_tab <- comb_tab[order(comb_tab$background, comb_tab$database, comb_tab$p.adjust), ]
+    write_csv_safe(comb_tab, file.path(OUT, "ORA_combined_updown_GO_KEGG.csv"))
+    print(table(comb_tab$background, comb_tab$found_in_split))
+    ## GO redundancy reduction for the plots, same as the up / down plots (2.1): the CSV above keeps
+    ## every term (and found_in_split compares unsimplified sets); plots + *_simplified.csv use only
+    ## the GO terms kept by simplify (GO_SIMPLIFY, Wang, cutoff 0.7). KEGG is not simplified.
+    comb_keep <- cached(
+      file.path(OUT, "ORA_combined_2BG_simplifiedGO.Rdata"),
+      key  = list(all = sort(DEG_all), bg = sort(bg_syms), cut = ORA_CUT, simplify = GO_SIMPLIFY),
+      expr = lapply(ora_comb, function(o) {
+        if (is.null(o$GO) || !nrow(as.data.frame(o$GO))) character(0)
+        else as.data.frame(simplify_go_all(o$GO, keytype = "ENTREZID"))$ID }))
+    comb_tab <- comb_tab[comb_tab$database == "KEGG" |
+                         mapply(function(id, bg) id %in% comb_keep[[bg]], comb_tab$ID, comb_tab$background), ]
+    write_csv_safe(comb_tab, file.path(OUT, "ORA_combined_updown_GO_KEGG_simplified.csv"))
+    print(table(comb_tab$background, comb_tab$found_in_split))
+    ## one bar plot of the 10 lowest-p.adjust terms of `d`
+    ## lab_size = bar-label font size (mm); x_pad = room right of the longest bar for its label
+    comb_plot <- function(d, title, subtitle, wrap = 28, lab_size = 2.8, x_pad = 0.35) {
+      d <- utils::head(d[order(d$p.adjust), ], 10)
+      d$Description <- factor(d$Description, levels = rev(unique(d$Description)))
+      d$lab <- sprintf("%d up / %d down", d$n_up, d$n_down)
+      ggplot(d, aes(-log10(p.adjust), Description, fill = pct_up)) + geom_col(width = 0.75) +
+        geom_text(aes(label = lab), hjust = -0.05, size = lab_size) +
+        scale_fill_gradient2(low = GRAD_DOWN[["high"]], mid = "grey85", high = GRAD_UP[["high"]], midpoint = 50,
+                             limits = c(0, 100), name = "% up") +
+        scale_x_continuous(expand = expansion(mult = c(0, x_pad))) +
+        scale_y_discrete(labels = function(x) stringr::str_wrap(x, wrap)) +
+        labs(title = title, subtitle = subtitle, x = "-log10(BH adj. p)", y = NULL) +
+        theme_bw(base_size = 10) + theme(plot.title.position = "plot")
+    }
+    for (bg in unique(comb_tab$background)) {
+      d <- comb_tab[comb_tab$background == bg, ]
+      ## 4 x 5 in: title / subtitle broken over lines, smaller bar labels, legend at the bottom
+      p <- comb_plot(d, sprintf("%s - whole-signature ORA\n(up + down); background:\n%s", COHORT, bg_label(bg)),
+                     "top 10 GO / KEGG terms (GO redundancy-reduced);\ncolour = share of the term's genes that are up",
+                     wrap = 24, lab_size = 2.2, x_pad = 0.45) +
+        theme(legend.position = "bottom", legend.key.height = unit(3, "mm"))   # frees width for the bar labels
+      print(p); save_fig(p, file.path(PLOTS, sprintf("ORA_combined_updown_top10_%s.tiff", bg)), width = 4, height = 5)
+      ## the reviewer's question: terms only the combined query finds (missed by the up / down split)
+      d_only <- d[d$found_in_split == "combined only", ]
+      if (!nrow(d_only)) { cat(bg, ": no combined-only terms\n"); next }
+      p <- comb_plot(d_only, sprintf("%s - terms found only by the combined (up + down) ORA\nbackground: %s", COHORT, bg_label(bg)),
+                     sprintf("top 10 of %d terms not significant in the up or down ORA (GO redundancy-reduced); colour = share up", nrow(d_only)))
+      print(p); save_fig(p, file.path(PLOTS, sprintf("ORA_combined_only_top10_%s.tiff", bg)), width = 7, height = 5)
+    }
+  }
+}
+```
+
+## 2.2 GO ORA split by matrisome division, three backgrounds
+
+```{r ora-division, fig.width=11, fig.height=7}
+grp <- list()
+for (dr in c("Up", "Down")) for (dv in DIVS)
+  grp[[paste(dr, dv, sep = "|")]] <- unique(ov$Gene[ov$Direction == dr & ov$Matrisome_Division %in% dv])
+print(vapply(grp, length, integer(1)))
+ora_div_bg <- cached(
+  file.path(OUT, "ORA_GO_by_division_3BG.Rdata"),
+  key  = list(grp = lapply(grp, sort), bg = sort(bg_syms), cut = ORA_CUT),
+  expr = lapply(stats::setNames(ORA_BACKGROUNDS, ORA_BACKGROUNDS), function(bg) {
+    out <- lapply(names(grp), function(gn) {
+      dv <- sub("^[^|]+\\|", "", gn)
+      run_ora(grp[[gn]], to_entrez(BG_SYMS[[bg]](dv)), kegg = FALSE)$GO
+    })
+    stats::setNames(out, names(grp))
+  }))
+
+for (bg in names(ora_div_bg)) {
+  d <- division_bar_data(ora_div_bg[[bg]], DIVS, TOP_TERMS$per_division)
+  if (is.null(d)) { cat(sprintf("by-division (%s): no terms\n", bg)); next }
+  write_csv_safe(d, file.path(OUT, sprintf("ORA_GO_byDivision_combined_top%d_%s.csv", TOP_TERMS$per_division, bg)))
+  p <- diverging_bar(d, "division", pal_low = c("#c6dbef", "#fcbba1"), pal_high = unname(PAL_DIVISION),
+                     labels = paste0(DIVS, "\n-log10(adj.P)"), wrap = 45, xpad = 1.25,
+                     title = sprintf("%s - GO ORA by matrisome division (%s)", COHORT, bg),
+                     subtitle = sprintf("top %d per division per direction; background = %s",
+                                        TOP_TERMS$per_division, bg_label(bg)))
+  axis_report(p, d, sprintf("by-division (%s)", bg))
+  print(p)
+  save_fig(p, file.path(PLOTS, sprintf("ORA_GO_byDivision_combined_barplot_top%d_%s.tiff",
+                                       TOP_TERMS$per_division, bg)),
+           width = 8, height = max(5, 0.42 * nrow(d) + 2))
+}
+
+for (dr in c("Up", "Down")) for (dv in DIVS) {
+  key <- paste(dr, dv, sep = "|")
+  dfs <- lapply(ORA_BACKGROUNDS, function(bg) { o <- ora_div_bg[[bg]][[key]]
+    if (is.null(o)) data.frame() else as.data.frame(o) })
+  names(dfs) <- ORA_BACKGROUNDS
+  if (!any(vapply(dfs, nrow, integer(1)) > 0)) next
+  ids  <- unique(unlist(lapply(dfs, function(d) if (nrow(d)) d$ID)))
+  desc <- stats::setNames(rep(NA_character_, length(ids)), ids)
+  for (d in dfs) if (nrow(d)) { m <- is.na(desc[d$ID]); desc[d$ID[m]] <- d$Description[m] }
+  cmp <- data.frame(ID = ids, Description = unname(desc[ids]), stringsAsFactors = FALSE)
+  for (bg in ORA_BACKGROUNDS)
+    cmp[[paste0("p.adjust_", bg)]] <- if (nrow(dfs[[bg]])) dfs[[bg]]$p.adjust[match(cmp$ID, dfs[[bg]]$ID)] else NA_real_
+  hit <- !is.na(as.matrix(cmp[, paste0("p.adjust_", ORA_BACKGROUNDS), drop = FALSE]))
+  cmp$survives  <- apply(hit, 1, function(r) paste(ORA_BACKGROUNDS[r], collapse = " + "))
+  cmp$n_bg      <- rowSums(hit)
+  cmp$direction <- dr; cmp$division <- dv
+  cmp <- cmp[order(-cmp$n_bg, cmp$p.adjust_genomeBG), ]
+  write_csv_safe(cmp, file.path(OUT, sprintf("ORA_GO_byDivision_%s_%s_backgroundComparison.csv",
+                                             tolower(dr), gsub("[^A-Za-z]", "", dv))))
+}
+```
+
+## 2.3 Consolidated ORA export
+
+```{r ora-bundle}
+long <- list(); DIR_LAB <- c(up = "Up", down = "Down")
+for (bg in names(ora_res)) for (dr in c("up", "down")) for (db in c("GO", "KEGG")) {
+  long[[length(long) + 1]] <- tidy_ora(ora_res[[bg]][[dr]][[db]], "updown", db, bg, DIR_LAB[dr], "all", FALSE)
+  po <- ora_plotobj[[paste(bg, dr, db, sep = "|")]]
+  if (db == "GO" && !is.null(po))
+    long[[length(long) + 1]] <- tidy_ora(po, "updown", db, bg, DIR_LAB[dr], "all", TRUE)
+}
+for (bg in names(ora_div_bg)) for (dr in c("Up", "Down")) for (dv in DIVS)
+  long[[length(long) + 1]] <- tidy_ora(ora_div_bg[[bg]][[paste(dr, dv, sep = "|")]],
+                                       "byDivision", "GO", bg, dr, dv, FALSE)
+ora_long <- add_fold_enrichment(do.call(rbind, long))
+if (!is.null(ora_long) && nrow(ora_long)) {
+  ora_long <- ora_long[order(ora_long$section, ora_long$database, ora_long$background,
+                             ora_long$division, ora_long$direction, ora_long$p.adjust), ]
+  write_csv_safe(ora_long, file.path(OUT, "ORA_all_results_long.csv"))
+}
+```
+
+## 2.4 MatrisomeAnalyzeR composition
+
+```{r matrisome-analyzer, fig.width=8, fig.height=5}
+if (requireNamespace("MatrisomeAnalyzeR", quietly = TRUE)) {
+  ## must be ATTACHED: matriannotate() looks up its bundled `matrisome.list` on the
+  ## search path ("object 'matrisome.list' not found" when only namespaced)
+  suppressPackageStartupMessages(library(MatrisomeAnalyzeR))
+  for (dr in c("up", "down")) {
+    g <- if (dr == "up") DEG_up else DEG_down
+    if (!length(g)) next
+    a <- MatrisomeAnalyzeR::matriannotate(data = data.frame(gene = g), gene.column = "gene", species = "human")
+    write_csv_safe(a, file.path(OUT, sprintf("matrisome_annot_%s.csv", dr)))
+    p <- tryCatch(MatrisomeAnalyzeR::matribar(data = a), error = function(e) NULL)
+    if (!is.null(p)) { print(p); save_fig(p, file.path(PLOTS, sprintf("matrisome_bar_%s.tiff", dr)), 8, 5) }
+  }
+}
+```
+
+# 3. Export
+
+```{r export}
+saveRDS(list(cohort = COHORT, gsea_summary = gsea_df, dot = dot_df,
+             go = lapply(gsea, `[[`, "go"), kegg = lapply(gsea, `[[`, "kegg"),
+             ora_long = ora_long),
+        file.path(OUT, "enrichment_stage.rds"))
+sessionInfo()
+```

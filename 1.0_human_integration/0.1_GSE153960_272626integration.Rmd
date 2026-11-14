@@ -1,0 +1,743 @@
+---
+title: "GSE153960 + GSE272626 — integration, pooled-control assembly & batch check"
+author: "NINGNING"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 6)
+```
+
+# 0. Scope & design
+
+Two spinal-cord ALS RNA-seq cohorts are harmonised and pooled **at the control
+level only**:
+
+* **GSE153960** (NYGC, 2 sequencing platforms; versioned Ensembl counts)
+* **GSE272626** (single platform; gene-symbol counts)
+
+Because GSE272626 has very few controls per region, the **control samples are
+pooled across cohorts within each region** (153960-cervical + 272626-cervical,
+153960-lumbar + 272626-lumbar). **ALS samples stay cohort-specific.** Two
+`.Rdata` files are exported so each cohort's downstream DEG runs *its own ALS vs
+the shared pooled-control set*, per region.
+
+> **Batch/confounding caveat.** Pooling controls across studies means the
+> `GSE_series` (study) factor is partially confounded with disease group — most
+> strongly for GSE272626, whose ALS samples are all one study while the control
+> pool is dominated by the other. Counts are therefore exported **raw**, with a
+> `platform` column (3 levels once pooled), so downstream DESeq2 can adjust for
+> batch in-model (`~ platform + Sex + Group`; platform subsumes study). §6 (PCA)
+> quantifies how strong the study batch
+> actually is.
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(DESeq2)
+  library(clusterProfiler)   # bitr: Ensembl -> SYMBOL
+  library(org.Hs.eg.db)
+  library(GEOquery)          # GSE272626 clinical pData
+  library(data.table)
+})
+options(stringsAsFactors = FALSE)
+set.seed(42)
+
+IN_153960 <- "input_GSE153960"
+IN_272626 <- "input_GSE272626"
+OUT_DIR   <- "."
+PLOTS     <- file.path(OUT_DIR, "plots"); dir.create(PLOTS, showWarnings = FALSE)
+
+## harmonisers used for both cohorts
+harmonise_sex   <- function(x) { s <- toupper(substr(trimws(as.character(x)), 1, 1)); s[!s %in% c("M","F")] <- NA; s }
+harmonise_group <- function(x) ifelse(grepl("CTL|Control", x, ignore.case = TRUE), "Control", "ALS")
+## Mixed bulbar + limb onset ("Bulbar and Limb", "Bulbar - Speech; Limb - ...") -> NA:
+## such samples stay in DE (onset is not a DE term) but drop out of every analysis that
+## adjusts for onset site (Cox, TF/score duration models). Axial + one site keeps that site.
+onset_site_of   <- function(x) dplyr::case_when(
+  grepl("\\bLimb\\b", x, ignore.case = TRUE) &
+    grepl("\\bBulbar\\b", x, ignore.case = TRUE) ~ NA_character_,
+  grepl("\\bLimb\\b",   x, ignore.case = TRUE) ~ "Limb",
+  grepl("\\bBulbar\\b", x, ignore.case = TRUE) ~ "Bulbar",
+  TRUE ~ NA_character_)
+
+## ONE mutation rule for both cohorts, from the NYGC donor table (ST1), which covers every
+## donor of both GSEs: a donor is a carrier if the site report is positive / NEK1 / FUS, the
+## NYGC C9orf72 repeat-primed PCR is positive, or the WGS ExpansionHunter C9orf72 call is
+## >= 30 repeats. (Added 2026-11-01, AUDIT I6: GSE272626 was filtered on its own
+## PatientMutation column only, which let 2 FUS carriers and 1 C9orf72 expansion through.)
+ST1 <- read.csv(file.path(IN_153960, "NYGC_Flagship_ST_1_3_Metadata_ST1.csv"), header = FALSE,
+                stringsAsFactors = FALSE, check.names = FALSE)
+colnames(ST1) <- ST1[2, ]; ST1 <- ST1[-(1:2), ]; ST1 <- ST1[!duplicated(ST1$donor_id), ]
+st1_carrier <- function(donor) {
+  r <- ST1[match(donor, ST1$donor_id), ]
+  eh <- suppressWarnings(as.numeric(r$c9orf72_max_call))
+  out <- grepl("positive|NEK1|FUS", r$site_reported_mutations, ignore.case = TRUE) |
+         r$c9orf72_rp_pcr %in% "Yes" | (!is.na(eh) & eh >= 30)
+  out[is.na(r$donor_id)] <- FALSE   # donor absent from ST1: no NYGC evidence either way
+  out
+}
+
+## the harmonised clinical schema every sample carries
+CLIN_COLS <- c("Sample","Subject","GSE_series","Group","Region","Sex","platform",
+               "disease_onset","disease_duration","age_at_death","RIN","PMI","Onset_site",
+               "Onset_detail")   # raw onset text, for the 3-level Table 1 (Bulbar / Limb / Others)
+```
+
+---
+
+# 1. GSE153960 — load & filter
+
+Load the workspace (`geo_meta`, `st3_annot`, `counts`, `align`), keep **cervical +
+lumbar** only, then apply the same filters as `B.GSE153960_DEG_analysis_20260716.Rmd`
+(rna_id in counts, disease ALS/Control, drop mutation carriers, RIN present and ≥ 5 --
+samples with unknown RIN are dropped -- PMI ≤ 24 h keeping unknown). The GSE272626 block in
+section 2 applies the identical rule.
+
+```{r gse153960-filter}
+load(file.path(IN_153960, "GSE153960_workspace.Rdata"))  # -> geo_meta, st3_annot, counts, align
+
+m <- st3_annot[grepl("Cervical_Spinal_Cord|Lumbar_Spinal_Cord", st3_annot$tissue_clean), , drop = FALSE]
+m <- m[m$rna_id %in% colnames(counts), , drop = FALSE]
+m <- m[m$disease_group %in% c("ALS", "Control"), , drop = FALSE]
+## criterion (2) stated explicitly: ALS = "Classical/Typical ALS" (all disease_group ALS
+## spinal-cord samples already are; this makes the rule visible), controls = non-neurological
+m <- m[(m$disease_group == "ALS" & m$subject_group_subcategory %in% "Classical/Typical ALS") |
+       (m$disease_group == "Control" & m$subject_group %in% "Non-Neurological Control"), , drop = FALSE]
+## mutation carriers: the shared ST1 rule (st1_carrier, sec.0). It contains the earlier
+## site-report filter and the 2026-09-30 C9orf72 RP-PCR rule (NEUBB078VEG, NEUPU334DL1,
+## NEUEB569WFU: site report "Unknown" / "Negative (conflicts ExpansionHunter)").
+.mut <- st1_carrier(m$donor_id) |
+        grepl("positive|NEK1|FUS", m$site_reported_mutations, ignore.case = TRUE)
+cat(sprintf("Mutation carriers dropped: %d samples (%s)\n", sum(.mut),
+            paste(unique(m$donor_id[.mut]), collapse = ", ")))
+m <- m[!.mut, , drop = FALSE]
+m <- m[!is.na(suppressWarnings(as.numeric(m$rin))) & as.numeric(m$rin) >= 5, , drop = FALSE]
+m <- m[{ .p <- suppressWarnings(as.numeric(m$pmi)); is.na(.p) | .p <= 24 }, , drop = FALSE]  # PMI <= 24 h (keep unknown)
+m$platform <- geo_meta$platform[match(m$rna_id, geo_meta$sample_id)]
+
+cnt_153960 <- as.matrix(counts[, m$rna_id, drop = FALSE])
+## RSEM expected counts are fractional: ROUND, then store as integer (storage.mode alone
+## truncated, e.g. 1858.94 -> 1858; changed 2026-09-30)
+cnt_153960 <- round(cnt_153960)
+storage.mode(cnt_153960) <- "integer"
+
+clin_153960 <- data.frame(
+  Sample           = m$rna_id,
+  Subject          = m$donor_id,
+  GSE_series       = "GSE153960",
+  Group            = harmonise_group(m$disease_group),
+  Region           = ifelse(grepl("Cervical", m$tissue_clean), "cervical", "lumbar"),
+  Sex              = harmonise_sex(m$sex_call),
+  platform         = m$platform,
+  disease_onset    = suppressWarnings(as.numeric(m$age_at_symptom_onset)),
+  disease_duration = suppressWarnings(as.numeric(m$disease_duration_in_months)),
+  age_at_death     = suppressWarnings(as.numeric(m$age_at_death)),
+  RIN              = suppressWarnings(as.numeric(m$rin)),
+  PMI              = suppressWarnings(as.numeric(m$pmi)),
+  Onset_site       = onset_site_of(m$site_of_motor_onset),
+  Onset_detail     = trimws(as.character(m$site_of_motor_onset)),
+  stringsAsFactors = FALSE)[, CLIN_COLS]
+
+cat("GSE153960 after filter:\n"); print(table(clin_153960$Group, clin_153960$Region))
+cat(sprintf("counts: %d genes (Ensembl) x %d samples\n", nrow(cnt_153960), ncol(cnt_153960)))
+```
+
+---
+
+# 2. GSE272626 — load & filter
+
+Clinical from `getGEO` + the local pdata extension, same broad filter as
+`1.validation_GSE272626.Rmd` (drop 2 anomalous, keep mutation == "Unknown",
+CTL without ICH, classical ALS, cervical/lumbar). Counts are per-sample symbol
+files under `GSE272626_RAW/`. **RIN** (per-sample, from `272626-supple-SampleID.csv`,
+keyed by `si$Title`) and **PMI** (per-patient *Post Mortem Interval in Hours*, from
+`272626-supple-PatientID1.csv`, keyed by `si$Subject`) are now joined in, and the same
+QC as GSE153960 is applied: **RIN ≥ 5** (unknown RIN dropped; none is unknown) and
+**PMI ≤ 24 h** (unknown PMI kept).
+
+```{r gse272626-clinical}
+## series matrix kept in input_GSE272626/ (downloaded once, then read locally) and
+## columns taken by NAME, not position (was c(1:2, 39:42); identical selection)
+## read the local copy: getGEO("GSE272626", destdir = ) still queries GEO online first and
+## failed with HTTP 404 on 2026-11-01
+gset <- list(getGEO(filename = file.path(IN_272626, "GSE272626_series_matrix.txt.gz"), getGPL = FALSE))
+si   <- pData(gset[[1]])[, c("title", "geo_accession", "disease state:ch1", "gender:ch1",
+                              "subject id:ch1", "tissue:ch1")]
+colnames(si) <- c("Title", "GEO", "Disease", "Sex", "Subject", "Tissue")
+
+ext <- read.csv(file.path(IN_272626, "272626-supple-PatientID1.csv"),
+                header = FALSE, stringsAsFactors = FALSE)
+colnames(ext) <- ext[2, ]; ext <- ext[-(1:2), ]; rownames(ext) <- ext[, 1]
+
+## per-sample RIN — 272626-supple-SampleID.csv (its "Sample" column matches si$Title);
+## per-patient PMI ("Post Mortem Interval in Hours") is already carried in `ext`.
+smp <- read.csv(file.path(IN_272626, "272626-supple-SampleID.csv"),
+                header = FALSE, stringsAsFactors = FALSE)
+colnames(smp) <- smp[2, ]; smp <- smp[-(1:2), ]
+rin_by_title <- setNames(suppressWarnings(as.numeric(smp$RIN)), trimws(smp$Sample))
+
+anno <- cbind(si, ext[match(si$Subject, rownames(ext)), ])
+colnames(anno) <- make.unique(colnames(anno))
+
+anno <- anno[!rownames(anno) %in% c("GSM8407919", "GSM8407920"), ]                 # anomalous
+anno <- anno[!is.na(anno$PatientMutation) & anno$PatientMutation == "Unknown", ]   # mutation filter
+## + the shared NYGC ST1 rule (AUDIT I6): carriers the GSE272626 table lists as "Unknown"
+.mut <- st1_carrier(anno$Subject)
+cat(sprintf("GSE272626 ST1 mutation carriers dropped: %d samples (%s)\n", sum(.mut),
+            paste(unique(anno$Subject[.mut]), collapse = ", ")))
+anno <- anno[!.mut, ]
+## + GSE272626's own C9orf72 column ("C9 repeat expanded, >=30"); 2026-11-03 cross-check:
+## every "Yes" is already PatientMutation == "C9ORF72", so this drops nothing -- kept so the
+## rule reads every genetic field the two cohorts provide
+anno <- anno[!anno$`C9 repeat expanded, >=30` %in% "Yes", ]
+ctl  <- anno %>% filter(Group == "CTL", `Cause of Death` != "Intracerebral Hemorrhage")
+## criterion (2) for controls stated explicitly, as in GSE153960: NYGC "Non-Neurological
+## Control" (ST1 subject_group). All 11 GSE272626 controls already are (2026-11-03): a no-op.
+ctl  <- ctl[ST1$subject_group[match(ctl$Subject, ST1$donor_id)] %in% "Non-Neurological Control", ]
+als  <- anno %>% mutate(.dd = trimws(`Detailed description`)) %>%
+        filter(.dd == "Classical/Typical ALS") %>% dplyr::select(-.dd)
+keep_tissues <- c("cervical spinal cord", "lumbar spinal cord")
+ctl <- ctl[ctl$Tissue %in% keep_tissues, ]; als <- als[als$Tissue %in% keep_tissues, ]
+broad <- rbind(ctl, als); broad$Tissue <- gsub(" spinal cord", "", broad$Tissue)
+
+clin_272626 <- data.frame(
+  Sample           = rownames(broad),
+  Subject          = broad$Subject,
+  GSE_series       = "GSE272626",
+  Group            = harmonise_group(broad$Group),
+  Region           = broad$Tissue,
+  Sex              = harmonise_sex(broad$Sex),
+  platform         = "GSE272626_single",
+  disease_onset    = suppressWarnings(as.numeric(gsub("[^0-9.\\-]", "", broad$`Age at Symptom Onset`))),
+  disease_duration = suppressWarnings(as.numeric(gsub("[^0-9.\\-]", "", broad$`Disease Duration in Months`))),
+  age_at_death     = suppressWarnings(as.numeric(gsub("[^0-9.\\-]", "", broad$`Age at Death`))),
+  RIN              = suppressWarnings(as.numeric(rin_by_title[trimws(broad$Title)])),
+  PMI              = suppressWarnings(as.numeric(gsub("[^0-9.\\-]", "", broad$`Post Mortem Interval in Hours`))),
+  Onset_site       = onset_site_of(broad$`Site of Motor Onset Detail`),
+  Onset_detail     = trimws(as.character(broad$`Site of Motor Onset Detail`)),
+  stringsAsFactors = FALSE)[, CLIN_COLS]
+
+## RIN/PMI join coverage
+cat(sprintf("RIN join: %d/%d samples matched a SampleID RIN | PMI known: %d/%d\n",
+            sum(!is.na(clin_272626$RIN)), nrow(clin_272626),
+            sum(!is.na(clin_272626$PMI)), nrow(clin_272626)))
+
+## QC filter -- now a TRUE mirror of GSE153960 (see 1 above, lines with m$rin / m$pmi):
+##   RIN : must be present AND >= 5   -> unknown RIN is DROPPED   (matches GSE153960)
+##   PMI : <= 24 h, unknown KEPT                                  (matches GSE153960)
+## The previous version kept unknown RIN here while GSE153960 dropped it, and the comment
+## claimed the two matched. On this data the rule is a no-op -- RIN is 188/188 complete in
+## GSE272626 and none is < 5 -- so harmonising changes NO samples and leaves every
+## downstream result (DEGs, the signature, all scores) byte-identical. It is fixed
+## so the two cohorts genuinely state the same rule for any future dataset.
+.n0      <- nrow(clin_272626)
+.rin_na  <- sum(is.na(clin_272626$RIN))
+.rin_low <- sum(!is.na(clin_272626$RIN) & clin_272626$RIN < 5)
+.pmi_hi  <- sum(!is.na(clin_272626$PMI) & clin_272626$PMI > 24)
+keep_qc  <- (!is.na(clin_272626$RIN) & clin_272626$RIN >= 5) &
+            (is.na(clin_272626$PMI) | clin_272626$PMI <= 24)
+cat(sprintf("QC drop: %d with RIN unknown, %d with RIN<5, %d with PMI>24 h (PMI unknown kept); %d -> %d samples\n",
+            .rin_na, .rin_low, .pmi_hi, .n0, sum(keep_qc)))
+cat(sprintf("PMI completeness: %d/%d known (%.0f%%) - PMI-unknown samples are retained, so PMI\n",
+            sum(!is.na(clin_272626$PMI)), .n0, 100 * mean(!is.na(clin_272626$PMI))))
+cat("  cannot be used as a covariate for this cohort without substantial sample loss.\n")
+if (.rin_na > 0)
+  message("NOTE: ", .rin_na, " GSE272626 sample(s) dropped for unknown RIN - this rule ",
+          "previously kept them, so DEG results WILL differ from the last knit.")
+clin_272626 <- clin_272626[keep_qc, ]
+
+cat("GSE272626 after filter:\n"); print(table(clin_272626$Group, clin_272626$Region))
+```
+
+```{r gse272626-counts}
+raw_dir <- file.path(IN_272626, "GSE272626_RAW")
+files   <- list.files(raw_dir, full.names = TRUE, pattern = "\\.gz$")
+all_data <- lapply(files, function(f) read.delim(f, sep = "\t", header = TRUE, stringsAsFactors = FALSE))
+sym_col  <- all_data[[1]][, 1]
+cnt_272626_all <- do.call(cbind, lapply(all_data, function(df) df[, 2]))
+rownames(cnt_272626_all) <- sym_col
+colnames(cnt_272626_all) <- sub("_.*", "", basename(files))
+
+common_s   <- intersect(clin_272626$Sample, colnames(cnt_272626_all))
+clin_272626 <- clin_272626[match(common_s, clin_272626$Sample), ]
+cnt_272626  <- as.matrix(cnt_272626_all[, common_s, drop = FALSE])
+storage.mode(cnt_272626) <- "integer"
+cat(sprintf("counts: %d genes (symbol) x %d samples\n", nrow(cnt_272626), ncol(cnt_272626)))
+```
+
+---
+
+# 3. Gene-ID harmonisation (Ensembl → symbol, then intersect)
+
+GSE153960 rows are **versioned Ensembl IDs**; GSE272626 rows are **gene symbols**.
+Map GSE153960 to HGNC symbols (summing counts when several Ensembl IDs collapse to
+one symbol), collapse any duplicate symbols in GSE272626 the same way, then keep the
+**intersection** of symbols present in both cohorts.
+
+```{r gene-harmonise}
+## GSE153960: Ensembl -> symbol, sum counts per symbol
+ens   <- sub("\\..*$", "", rownames(cnt_153960))
+gmap  <- suppressWarnings(bitr(unique(ens), "ENSEMBL", "SYMBOL", org.Hs.eg.db))
+gmap  <- gmap[!duplicated(gmap$ENSEMBL), ]
+sym1  <- gmap$SYMBOL[match(ens, gmap$ENSEMBL)]
+keep1 <- !is.na(sym1)
+cnt_153960_sym <- rowsum(cnt_153960[keep1, , drop = FALSE], group = sym1[keep1])
+
+## GSE272626: collapse any duplicate symbols too (defensive)
+cnt_272626_sym <- rowsum(cnt_272626, group = rownames(cnt_272626))
+
+common_genes <- intersect(rownames(cnt_153960_sym), rownames(cnt_272626_sym))
+cat(sprintf("Symbols — 153960: %d | 272626: %d | shared: %d\n",
+            nrow(cnt_153960_sym), nrow(cnt_272626_sym), length(common_genes)))
+
+cnt_153960_sym <- cnt_153960_sym[common_genes, , drop = FALSE]
+cnt_272626_sym <- cnt_272626_sym[common_genes, , drop = FALSE]
+```
+
+---
+
+# 4. Sample / individual overlap between the two GSEs
+
+Check whether any donor or sample identifier is shared. The two studies are **not
+fully independent at the individual level**: **controls are pooled across cohorts by
+design** (shared, hence not independent), and a few donors also contributed
+**different regions** to each cohort. No **sample ID** is shared, so no sample is
+double-used in any single model; the shared-donor table below is printed as a standing
+reminder of the individual-level overlap.
+
+```{r overlap-check}
+id_overlap   <- intersect(colnames(cnt_153960_sym), colnames(cnt_272626_sym))
+subj_overlap <- intersect(clin_153960$Subject, clin_272626$Subject)
+cat(sprintf("Shared sample IDs : %d\n", length(id_overlap)))
+cat(sprintf("Shared subject IDs: %d\n", length(subj_overlap)))
+
+## --- Shared-donor reminder table ------------------------------------------
+## Same individual, but which sample / region / group each cohort actually uses.
+## Different sample IDs (+ usually opposite regions) => no sample is double-counted;
+## kept here purely as a standing reminder that the cohorts share some donors.
+if (length(subj_overlap)) {
+  side <- function(cl, subj, tag) {
+    d <- cl[match(subj, cl$Subject), c("Sample", "Group", "Region")]
+    colnames(d) <- paste0(c("Sample", "Group", "Region"), "_", tag)
+    d
+  }
+  shared_donors <- data.frame(
+    Subject = subj_overlap,
+    side(clin_153960, subj_overlap, "153960"),
+    side(clin_272626, subj_overlap, "272626"),
+    stringsAsFactors = FALSE, row.names = NULL)
+  n_als <- sum(shared_donors$Group_153960 == "ALS" | shared_donors$Group_272626 == "ALS")
+  n_ctl <- sum(shared_donors$Group_153960 == "Control" & shared_donors$Group_272626 == "Control")
+  cat(sprintf("\n!! %d donor(s) appear in BOTH cohorts \u2014 %d ALS, %d Control (reminder):\n",
+              nrow(shared_donors), n_als, n_ctl))
+  print(shared_donors, row.names = FALSE)
+  write.csv(shared_donors, file.path(OUT_DIR, "shared_donors_across_cohorts.csv"),
+            row.names = FALSE)
+  cat("\nControls are pooled across cohorts by design (shared -> NOT independent).\n",
+      "ALS samples are cohort-specific, but the ALS donors above still contributed a\n",
+      "different region to each cohort, so the ALS sets are not *strictly* independent at\n",
+      "the individual level either. Crucially, no sample ID is shared, so nothing is\n",
+      "double-counted within any single DE / scoring model.\n", sep = "")
+} else {
+  shared_donors <- NULL
+  cat("=> No overlapping individuals/samples: the two cohorts are independent.\n")
+}
+```
+
+## 4a.1 Enforce ALS person-independence (drop repeated ALS donors from GSE272626)
+
+To make the **ALS** arms of the two cohorts independent at the individual level, any donor who
+is ALS in **both** cohorts is retained in the discovery cohort (GSE153960) and their
+**GSE272626** sample(s) are removed here — at the start of the pipeline, so the exclusion
+propagates to *every* downstream GSE272626 analysis (metadata/Table 1, DE, signature scoring,
+TF and the prognostic notebooks) rather than being applied in one section only.
+
+**Controls are deliberately NOT filtered:** they are pooled across cohorts by design and are
+therefore shared/non-independent regardless, so removing the two shared control donors would
+lose data without buying independence. This remains a disclosed limitation.
+
+```{r drop-shared-als-donors}
+## ALS donors present in BOTH cohorts -> drop their GSE272626 samples (keep discovery).
+als_subj_153960 <- unique(clin_153960$Subject[clin_153960$Group == "ALS"])
+drop_subj <- intersect(unique(clin_272626$Subject[clin_272626$Group == "ALS"]), als_subj_153960)
+drop_samp <- clin_272626$Sample[clin_272626$Subject %in% drop_subj & clin_272626$Group == "ALS"]
+
+if (length(drop_samp)) {
+  cat(sprintf("Removing %d GSE272626 ALS sample(s) from %d repeated donor(s): %s\n",
+              length(drop_samp), length(drop_subj), paste(drop_subj, collapse = ", ")))
+  print(clin_272626[clin_272626$Sample %in% drop_samp,
+                    c("Sample", "Subject", "Group", "Region")], row.names = FALSE)
+  clin_272626    <- clin_272626[!clin_272626$Sample %in% drop_samp, , drop = FALSE]
+  cnt_272626_sym <- cnt_272626_sym[, !colnames(cnt_272626_sym) %in% drop_samp, drop = FALSE]
+  ## keep clinical table and counts aligned
+  clin_272626    <- clin_272626[clin_272626$Sample %in% colnames(cnt_272626_sym), , drop = FALSE]
+  cnt_272626_sym <- cnt_272626_sym[, clin_272626$Sample, drop = FALSE]
+  cat("GSE272626 after ALS person-independence filter:\n")
+  print(table(clin_272626$Group, clin_272626$Region))
+} else {
+  cat("No repeated ALS donors between cohorts - nothing removed.\n")
+}
+stopifnot(!length(intersect(clin_272626$Subject[clin_272626$Group == "ALS"], als_subj_153960)))
+cat("ALS arms are now person-disjoint across cohorts (controls remain pooled by design).\n")
+```
+
+## 4a.2 Genetic screening of the retained donors (for Methods)
+
+Criterion (3) is applied above (sec.1 / sec.2: `st1_carrier()` + the cohorts' own mutation
+columns). This only reports how every retained donor was screened. ATXN2 intermediate repeats
+(30-33; a risk modifier, not a causal mutation) are **kept** (user decision 2026-11-03) and
+counted here. Family history of ALS/FTD without an identified mutation is not an exclusion.
+
+```{r genetic-screening}
+gs <- unique(rbind(clin_153960[, c("Subject", "GSE_series", "Group")],
+                   clin_272626[, c("Subject", "GSE_series", "Group")]))
+r  <- ST1[match(gs$Subject, ST1$donor_id), ]
+c9 <- suppressWarnings(as.numeric(r$c9orf72_max_call))
+ax <- suppressWarnings(as.numeric(r$atxn2_max_call))
+gs$WGS_C9_call     <- c9
+gs$C9_RPPCR        <- r$c9orf72_rp_pcr
+gs$site_report     <- r$site_reported_mutations
+gs$ATXN2_max_call  <- ax
+gs$family_history  <- r$family_history_of_als_ftd
+gs$C9_screened     <- !is.na(c9) | r$c9orf72_rp_pcr %in% c("Yes", "No")
+stopifnot(!any(c9 >= 30, na.rm = TRUE), !any(r$c9orf72_rp_pcr %in% "Yes"))   # no expansion retained
+write.csv(gs, file.path(OUT_DIR, "genetic_screening_retained_donors.csv"), row.names = FALSE)
+gsum <- do.call(rbind, lapply(split(gs, list(gs$GSE_series, gs$Group)), function(x) data.frame(
+  cohort = x$GSE_series[1], group = x$Group[1], donors = nrow(x),
+  C9_screened = sum(x$C9_screened), C9_not_screened = sum(!x$C9_screened),
+  C9_max_repeats = max(x$WGS_C9_call, na.rm = TRUE),
+  ATXN2_intermediate_ge30 = sum(x$ATXN2_max_call >= 30, na.rm = TRUE),
+  family_history_yes = sum(x$family_history %in% "Yes"))))
+print(gsum, row.names = FALSE)
+cat("Not C9-screened (no WGS / RP-PCR; no mutation reported):",
+    paste(gs$Subject[!gs$C9_screened], collapse = ", "), "\n")
+cat("ATXN2 >= 30 repeats (kept):", paste(sprintf("%s (%s, %g)", gs$Subject, gs$Group, gs$ATXN2_max_call)[which(gs$ATXN2_max_call >= 30)],
+                                         collapse = ", "), "\n")
+```
+
+---
+
+# 4b. Patient metadata export + clinical summary (Table 1; controls NOT pooled)
+
+Each cohort's filtered sample-level metadata is written out **separately**, keeping each
+cohort's own controls -- i.e. *before* the cross-cohort control pooling used downstream for DE.
+A combined long table stacks both cohorts with a `Cohort` label; because controls are not
+merged here, any donor shared across cohorts appears once per cohort.
+
+```{r export-metadata}
+common_cols <- intersect(names(clin_153960), names(clin_272626))
+md_153960 <- clin_153960[, common_cols, drop = FALSE]
+md_272626 <- clin_272626[, common_cols, drop = FALSE]
+write.csv(md_153960, file.path(OUT_DIR, "patient_metadata_GSE153960.csv"), row.names = FALSE)
+write.csv(md_272626, file.path(OUT_DIR, "patient_metadata_GSE272626.csv"), row.names = FALSE)
+
+## combined (stacked; controls NOT pooled -- each row keeps its source cohort)
+md_both <- rbind(cbind(Cohort = "GSE153960", md_153960),
+                 cbind(Cohort = "GSE272626", md_272626))
+write.csv(md_both, file.path(OUT_DIR, "patient_metadata_both_cohorts.csv"), row.names = FALSE)
+
+cat(sprintf("Exported patient metadata (controls NOT pooled): %d GSE153960 + %d GSE272626 = %d rows -> %s\n",
+            nrow(md_153960), nrow(md_272626), nrow(md_both), OUT_DIR))
+cat("\nPer-cohort Group x Region (each cohort keeps its own controls):\n")
+print(with(md_both, table(Cohort, Region, Group)))
+```
+
+## 4b.1 Clinical summary (Table 1, ALS vs Control)
+
+A `tableone`-style demographic/clinical summary comparing **ALS vs Control** per cohort and
+per region: categoricals (Sex, onset site) as n (%); age at onset / age at death / RIN as
+mean (SD); disease duration and PMI as median [IQR] (non-normal). p from chi-square/Fisher
+(categorical), t-test (normal) or Wilcoxon (non-normal). Onset variables are ALS-only.
+
+```{r clinical-summary}
+if (!requireNamespace("tableone", quietly = TRUE))
+  install.packages("tableone", repos = "https://cloud.r-project.org")
+suppressPackageStartupMessages(library(tableone))
+
+clin_vars <- c("Sex", "Onset_site", "disease_onset", "age_at_death", "RIN", "disease_duration", "PMI")
+fac_vars  <- c("Sex", "Onset_site")
+nonnorm   <- c("disease_duration", "PMI")
+
+make_table1 <- function(df, label) {
+  df <- df[!is.na(df$Group), , drop = FALSE]
+  df$Group <- factor(df$Group, levels = c("ALS", "Control"))
+  ## complete onset-site categories so ALS sums to 100%: Bulbar / Limb / Other
+  ## (anything not Bulbar/Limb, incl. mixed or unknown, -> Other; controls have no onset -> missing)
+  if ("Onset_site" %in% names(df)) {
+    os <- trimws(as.character(df$Onset_site)); os[is.na(os)] <- ""
+    df$Onset_site <- factor(dplyr::case_when(
+      as.character(df$Group) == "Control"                                      ~ NA_character_,
+      grepl("bulbar", os, ignore.case = TRUE) & !grepl("limb", os, ignore.case = TRUE) ~ "Bulbar",
+      grepl("limb",   os, ignore.case = TRUE) & !grepl("bulbar", os, ignore.case = TRUE) ~ "Limb",
+      TRUE                                                                      ~ "Other"),
+      levels = c("Bulbar", "Limb", "Other"))
+  }
+  vars <- intersect(clin_vars, names(df))
+  tab  <- tryCatch(tableone::CreateTableOne(vars = vars, strata = "Group", data = df,
+                     factorVars = intersect(fac_vars, vars), addOverall = FALSE),
+                   error = function(e) { message("Table1 failed (", label, "): ", conditionMessage(e)); NULL })
+  if (is.null(tab)) return(invisible(NULL))
+  m <- print(tab, nonnormal = intersect(nonnorm, vars), showAllLevels = TRUE,
+             quote = FALSE, noSpaces = TRUE, printToggle = FALSE)
+  m <- data.frame(Variable = rownames(m), m, row.names = NULL, check.names = FALSE, stringsAsFactors = FALSE)
+  write.csv(m, file.path(OUT_DIR, sprintf("clinical_summary_%s.csv", label)), row.names = FALSE)
+  cat(sprintf("\n=== Clinical summary (Table 1): %s ===\n", label)); print(m, row.names = FALSE)
+  invisible(m)
+}
+
+## per cohort (both regions) and per region within cohort
+make_table1(clin_153960, "GSE153960")
+make_table1(clin_272626, "GSE272626")
+for (rg in c("cervical", "lumbar")) {
+  make_table1(clin_153960[clin_153960$Region == rg, ], sprintf("GSE153960_%s", rg))
+  make_table1(clin_272626[clin_272626$Region == rg, ], sprintf("GSE272626_%s", rg))
+}
+```
+
+---
+
+# 5. Assemble the combined matrix + clinical
+
+```{r assemble}
+stopifnot(identical(rownames(cnt_153960_sym), rownames(cnt_272626_sym)))
+combined_counts   <- cbind(cnt_153960_sym, cnt_272626_sym)
+combined_clinical <- rbind(clin_153960, clin_272626)
+combined_clinical <- combined_clinical[match(colnames(combined_counts), combined_clinical$Sample), ]
+stopifnot(identical(colnames(combined_counts), combined_clinical$Sample))
+rownames(combined_clinical) <- combined_clinical$Sample
+
+cat("=== Combined cohort: Group × Region × GSE ===\n")
+print(with(combined_clinical, table(Region, Group, GSE_series)))
+cat(sprintf("\nCombined matrix: %d genes x %d samples\n",
+            nrow(combined_counts), ncol(combined_counts)))
+```
+
+---
+
+# 6. PCA — batch check (VST of the pooled raw counts)
+
+VST (blind) on the pooled counts (low-count genes dropped for the transform), then
+PCA on the top-2000 most variable genes. Coloured separately by **GSE series,
+platform, sex, region** — first for **all samples (ALS + Control)**, then for
+**controls only** (the pool that actually gets shared).
+
+```{r pca}
+keep_g <- rowSums(combined_counts >= 10) >= max(3, floor(0.10 * ncol(combined_counts)))
+dds    <- DESeqDataSetFromMatrix(combined_counts[keep_g, ], combined_clinical, design = ~ 1)
+vsd    <- vst(dds, blind = TRUE)
+vmat   <- assay(vsd)
+
+pca_plot <- function(samples, colour_by, title_txt) {
+  v    <- vmat[, samples, drop = FALSE]
+  topg <- head(order(apply(v, 1, var), decreasing = TRUE), 2000)
+  pc   <- prcomp(t(v[topg, ]), center = TRUE, scale. = FALSE)
+  pv   <- round(100 * pc$sdev^2 / sum(pc$sdev^2), 1)
+  d    <- data.frame(PC1 = pc$x[,1], PC2 = pc$x[,2],
+                     grp   = as.factor(combined_clinical[samples, colour_by]),
+                     Group = factor(combined_clinical[samples, "Group"], levels = c("Control", "ALS")))
+  ggplot(d, aes(PC1, PC2, colour = grp, shape = Group)) +
+    geom_point(size = 2.3, alpha = 0.8) +
+    scale_shape_manual(values = c(Control = 16, ALS = 17)) +
+    labs(title = title_txt, colour = colour_by, shape = "Group",
+         x = sprintf("PC1 (%.1f%%)", pv[1]), y = sprintf("PC2 (%.1f%%)", pv[2])) +
+    theme_bw(base_size = 12)
+}
+
+all_s <- combined_clinical$Sample
+ctl_s <- combined_clinical$Sample[combined_clinical$Group == "Control"]
+
+for (v in c("platform", "Sex", "Region")) {
+  p <- pca_plot(all_s, v, sprintf("PCA (ALS + Control) — coloured by %s", v))
+  print(p); ggsave(file.path(PLOTS, sprintf("PCA_all_%s.tiff", v)), p, width = 7, height = 5, dpi = 300)
+}
+for (v in c("platform", "Sex", "Region")) {
+  p <- pca_plot(ctl_s, v, sprintf("PCA (Control only) — coloured by %s", v))
+  print(p); ggsave(file.path(PLOTS, sprintf("PCA_control_%s.tiff", v)), p, width = 7, height = 5, dpi = 300)
+}
+```
+
+---
+
+# 6b. Post-limma batch diagnostic (per export cohort)
+
+The §6 PCA above is on the **uncorrected** pooled VST. Here we reproduce, for each
+export cohort, the **exact limma correction its downstream notebook applies**, then
+check whether the cross-cohort (dataset) batch is actually gone while the disease
+signal is retained:
+
+* **GSE153960 export** → `C.GSE153960signature_analysis.Rmd`: `batch = platform` (+ Sex)
+  — `platform` includes the pooled controls' `GSE272626_single` level, so it also
+  removes the cross-cohort batch.
+* **GSE272626 export** → `1.validation_GSE272626.Rmd`: `batch = platform` (+ Sex) too.
+  Correcting on `GSE_series` (2 levels) here leaves the **two GSE153960 platforms**
+  carried by the borrowed controls uncorrected (they get one lumped shift), which
+  shows up as residual cross-cohort separation on PCA; `platform` (3 levels) fixes it.
+
+For each cohort we plot the corrected PCA coloured by **platform** — which has
+three levels (the two GSE153960 platforms + GSE272626_single), so it also shows the
+study/dataset split — and shaped by disease or sex: **platform × disease**,
+**platform × sex**, **sex × disease**, plus a **controls-only** view (the key
+check: after correction the three platforms should overlap). A MANOVA on the
+leading corrected PCs quantifies each effect (large p on a *Platform* term = well
+corrected; small p on *Group* = disease signal retained). Note the **platform ×
+disease** interaction is *not estimable* — the borrowed cohort contributes no ALS
+on its platform, so platforms can only be compared within controls; that is exactly
+why only controls are pooled.
+
+```{r post-limma-diagnostic, fig.width=8, fig.height=5}
+suppressPackageStartupMessages(library(limma))
+
+## all samples of one export cohort = that GSE's ALS + the shared pooled controls
+cohort_samples <- function(als_gse)
+  combined_clinical$Sample[(combined_clinical$GSE_series == als_gse &
+                            combined_clinical$Group == "ALS") |
+                            combined_clinical$Group == "Control"]
+
+## VST(blind) -> downstream limma (batch_col + Sex, preserve Group) -> corrected PCs
+pca_corrected <- function(als_gse, batch_col, tag) {
+  s   <- cohort_samples(als_gse)
+  cl  <- combined_clinical[s, , drop = FALSE]
+  cnt <- combined_counts[, s, drop = FALSE]
+  keep <- rowSums(cnt >= 10) >= max(3, floor(0.25 * ncol(cnt)))
+  dds  <- DESeqDataSetFromMatrix(cnt[keep, ], cl, design = ~ 1)
+  vmat <- assay(vst(dds, blind = TRUE))
+  corr <- limma::removeBatchEffect(
+            vmat,
+            batch  = factor(cl[[batch_col]]),
+            batch2 = factor(cl$Sex),
+            design = model.matrix(~ factor(cl$Group)))
+  topg <- head(order(apply(corr, 1, var), decreasing = TRUE), 2000)
+  pc   <- prcomp(t(corr[topg, ]), center = TRUE, scale. = FALSE)
+  pv   <- round(100 * pc$sdev^2 / sum(pc$sdev^2), 1)
+  d <- data.frame(PC1 = pc$x[,1], PC2 = pc$x[,2], PC3 = pc$x[,3],
+                  Platform = factor(cl$platform),
+                  Sex     = factor(cl$Sex),
+                  Group   = factor(cl$Group, levels = c("Control", "ALS")),
+                  row.names = rownames(cl))
+  list(d = d, pv = pv, tag = tag, batch = batch_col)
+}
+
+.sc <- function(res, colour, shape, subtitle, dat = res$d) {
+  ggplot(dat, aes(PC1, PC2, colour = .data[[colour]], shape = .data[[shape]])) +
+    geom_point(size = 2.4, alpha = 0.85) +
+    labs(title = sprintf("%s — post-limma (batch = %s)", res$tag, res$batch),
+         subtitle = subtitle, colour = colour, shape = shape,
+         x = sprintf("PC1 (%.1f%%)", res$pv[1]),
+         y = sprintf("PC2 (%.1f%%)", res$pv[2])) +
+    theme_bw(base_size = 11)
+}
+
+## MANOVA on the leading corrected PCs (estimable models only)
+.man <- function(res) {
+  d  <- res$d; dc <- d[d$Group == "Control", , drop = FALSE]
+  jobs <- list(
+    list(nm = "all: Platform*Sex", d = d,  f = cbind(PC1,PC2,PC3) ~ Platform * Sex),
+    list(nm = "all: Sex*Group",   d = d,  f = cbind(PC1,PC2,PC3) ~ Sex * Group),
+    list(nm = "ctrl: Platform*Sex",d = dc, f = cbind(PC1,PC2,PC3) ~ Platform * Sex))
+  do.call(rbind, lapply(jobs, function(j) {
+    m <- tryCatch(summary(manova(j$f, data = j$d)), error = function(e) NULL)
+    if (is.null(m)) return(data.frame(cohort = res$tag, model = j$nm,
+                                      term = NA, Pillai = NA, p = NA))
+    tab <- m$stats; tab <- tab[rownames(tab) != "Residuals", , drop = FALSE]
+    data.frame(cohort = res$tag, model = j$nm, term = rownames(tab),
+               Pillai = round(tab[, "Pillai"], 3), p = signif(tab[, "Pr(>F)"], 3))
+  }))
+}
+
+res_list <- list(
+  pca_corrected("GSE153960", "platform",   "GSE153960 export"),
+  pca_corrected("GSE272626", "platform",   "GSE272626 export"))
+
+for (res in res_list) {
+  print(.sc(res, "Platform", "Group",
+            "platform × disease — the three platforms should overlap; ALS vs Control should separate"))
+  print(.sc(res, "Platform", "Sex", "platform × sex"))
+  print(.sc(res, "Sex", "Group",   "sex × disease"))
+  print(.sc(res, "Platform", "Sex",
+            "CONTROLS ONLY — key check: the three platforms should overlap after correction",
+            dat = res$d[res$d$Group == "Control", , drop = FALSE]))
+  tg <- gsub("[^A-Za-z0-9]+", "_", res$tag)
+  ggsave(file.path(PLOTS, sprintf("PCA_postlimma_%s_platform_disease.tiff", tg)),
+         .sc(res, "Platform", "Group", "platform × disease"), width = 7, height = 5, dpi = 300)
+  ggsave(file.path(PLOTS, sprintf("PCA_postlimma_%s_controls.tiff", tg)),
+         .sc(res, "Platform", "Sex", "controls only",
+             dat = res$d[res$d$Group == "Control", , drop = FALSE]),
+         width = 7, height = 5, dpi = 300)
+}
+
+man_tab <- do.call(rbind, lapply(res_list, .man))
+cat("\n=== MANOVA on leading post-limma PCs ===\n")
+cat("(large p on a Platform term = batch removed; small p on Group = disease retained;\n",
+    " Platform*Group is NOT estimable — the borrowed cohort's platform has no ALS — omitted)\n", sep = "")
+print(man_tab, row.names = FALSE)
+write.csv(man_tab, file.path(OUT_DIR, "postlimma_PCA_MANOVA.csv"), row.names = FALSE)
+```
+
+---
+
+
+# 7. Export — two `.Rdata` (each cohort's ALS + the shared pooled control)
+
+For each cohort and region, the exported count matrix is **[cohort ALS] + [pooled
+control across both cohorts]** (raw integer, symbol-level), with the matching
+clinical rows. Downstream: `DESeq2(~ platform + Sex + Group)` per region.
+
+```{r export}
+region_set <- function(als_gse, region) {
+  als  <- combined_clinical$Sample[combined_clinical$GSE_series == als_gse &
+                                   combined_clinical$Group == "ALS" &
+                                   combined_clinical$Region == region]
+  ctrl <- combined_clinical$Sample[combined_clinical$Group == "Control" &
+                                   combined_clinical$Region == region]   # pooled, both GSEs
+  s    <- c(als, ctrl)
+  list(counts = combined_counts[, s, drop = FALSE], clinical = combined_clinical[s, ])
+}
+
+## ----- GSE153960 export -----
+cer <- region_set("GSE153960", "cervical"); lum <- region_set("GSE153960", "lumbar")
+counts_cervical <- cer$counts; clinical_cervical <- cer$clinical
+counts_lumbar   <- lum$counts; clinical_lumbar   <- lum$clinical
+cat("GSE153960 export — cervical:\n"); print(table(clinical_cervical$Group, clinical_cervical$GSE_series))
+cat("GSE153960 export — lumbar:\n");   print(table(clinical_lumbar$Group,   clinical_lumbar$GSE_series))
+save(counts_cervical, clinical_cervical, counts_lumbar, clinical_lumbar,
+     file = file.path(OUT_DIR, "GSE153960_ALS_vs_pooledControl.Rdata"))
+
+## ----- GSE272626 export -----
+cer <- region_set("GSE272626", "cervical"); lum <- region_set("GSE272626", "lumbar")
+counts_cervical <- cer$counts; clinical_cervical <- cer$clinical
+counts_lumbar   <- lum$counts; clinical_lumbar   <- lum$clinical
+cat("GSE272626 export — cervical:\n"); print(table(clinical_cervical$Group, clinical_cervical$GSE_series))
+cat("GSE272626 export — lumbar:\n");   print(table(clinical_lumbar$Group,   clinical_lumbar$GSE_series))
+save(counts_cervical, clinical_cervical, counts_lumbar, clinical_lumbar,
+     file = file.path(OUT_DIR, "GSE272626_ALS_vs_pooledControl.Rdata"))
+
+cat("\nEach .Rdata holds: counts_cervical / clinical_cervical / counts_lumbar / clinical_lumbar\n")
+cat("Clinical columns:", paste(CLIN_COLS, collapse = ", "), "\n")
+
+## ----- combined matrix export (for 0.2 cell composition) -----
+## Purely additive: a third .Rdata alongside the two cohort exports above, holding the
+## un-split combined matrix. 0.2_cell_composition.Rmd scores cell-type modules ONCE on
+## this matrix so every downstream notebook reads identical per-sample scores instead of
+## recomputing them (the same single-source pattern as the 147-gene signature).
+stopifnot(identical(colnames(combined_counts), combined_clinical$Sample))
+save(combined_counts, combined_clinical,
+     file = file.path(OUT_DIR, "combined_counts_clinical.Rdata"))
+cat(sprintf("\nCombined export: %d genes x %d samples -> combined_counts_clinical.Rdata\n",
+            nrow(combined_counts), ncol(combined_counts)))
+```
+
+---
+
+# 8. Session info
+
+```{r session-info}
+sessionInfo()
+```

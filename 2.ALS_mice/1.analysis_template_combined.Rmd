@@ -1,0 +1,1401 @@
+---
+title: "`r if (isTRUE(params$integrated)) 'Integrated ECM family / GSEA - four mouse ALS cohorts + human' else { cfg_tmp <- yaml::read_yaml(params$config); sprintf('%s analysis - %s (%s)', ifelse(identical(cfg_tmp$platform,'microarray'),'Microarray','RNA-seq'), cfg_tmp$gse_id, cfg_tmp$contrast_label) }`"
+author: "Jianing"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+params:
+  config: "configs/GSE18597.yml"
+  integrated: FALSE
+  datasets: "GSE18597,GSE135539,GSE112629,GSE289729"
+---
+
+```{r setup, include=FALSE}
+## Two modes in ONE notebook:
+##   integrated = FALSE (default): per-dataset analysis of params$config (sections 1-9);
+##                                  ends by saving results/<GSE>/<GSE>_results_bundle.rds
+##   integrated = TRUE           : cross-dataset ECM family / GSEA section (section 10) only;
+##                                  reads the four bundles, writes results_integrated/
+INTEGRATED   <- isTRUE(params$integrated)
+is_micro     <- FALSE   # redefined from the config in per-dataset mode
+run_gse18597 <- FALSE
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  message    = FALSE,
+  warning    = FALSE,
+  fig.width  = 8,
+  fig.height = 6,
+  eval       = !INTEGRATED     # per-dataset chunks; section 10 sets eval = INTEGRATED
+)
+```
+
+<!--
+  Combined RNA-seq + microarray template (one dataset per render) + the integrated
+  cross-dataset ECM family section (formerly 2.integrated_ECM_family_dotplots.Rmd),
+  rendered once with params = list(integrated = TRUE) after the four datasets.
+  source("render_all.R") does both in the right order.
+  Platform is read from the YAML config (platform: rnaseq or microarray) and the
+  DE engine is chosen automatically: DESeq2 for RNA-seq, limma for microarray.
+  Everything else (config, R/ helpers, sample_parsers/) is shared.
+
+  Run one dataset:
+    rmarkdown::render("1.analysis_template_combined.Rmd",
+                      params = list(config = "configs/GSE112629.yml"))
+  Run ALL four datasets:  source("render_all.R")
+
+  Two GSE18597-only extras run only when cfg$gse_id == "GSE18597" (cached):
+    * Session 8 - maSigPro time-course
+    * Session 9 - TF activity inference (CollecTRI + ULM) + TF -> target network
+-->
+
+# 1. Setup
+
+```{r load-config}
+library(yaml)
+cfg <- yaml::read_yaml(params$config)
+
+## Platform / dataset switches - everything downstream branches on these.
+is_micro     <- identical(cfg$platform, "microarray")
+run_gse18597 <- identical(cfg$gse_id,  "GSE18597")
+
+source("R/packages.R")
+## TF-activity packages (decoupleR/OmnipathR) are only pulled in for GSE18597.
+load_packages(organism = cfg$organism, run_tf_activity = run_gse18597)
+
+## Serial BiocParallel backend. On Windows the default is a 10-worker socket cluster
+## (SnowParam), which fgsea (behind gseGO / gseKEGG / GSEA) picks up; its workers
+## can drop the connection, giving "error writing to connection ... sendData.SOCKnode"
+## after the report is written. Serial avoids sockets entirely.
+BiocParallel::register(BiocParallel::SerialParam(), default = TRUE)
+
+source("R/utils.R")
+source("R/sample_parsers.R")
+source("R/qc_plots.R")
+source("R/de_deseq2.R")     # RNA-seq engine
+source("R/de_limma.R")      # microarray engine
+source("R/volcano.R")
+source("R/gsea.R")
+
+## Extra libraries needed only by the GSE18597 time-course / TF sessions.
+if (run_gse18597) {
+  suppressPackageStartupMessages({
+    library(maSigPro); library(cluster)
+    library(decoupleR); library(OmnipathR)
+    library(pheatmap); library(rstatix); library(ggpubr)
+    library(tibble); library(tidyr)
+    library(igraph); library(ggraph); library(tidygraph)
+  })
+}
+
+dirs <- make_output_dirs(cfg$gse_id)
+
+## Checkpoint paths - defined once here, used throughout
+ck_pre       <- file.path(dirs$out, sprintf("%s_beforeDE.Rdata",    cfg$gse_id))
+ck_de        <- file.path(dirs$out, sprintf("%s_DE_results.Rdata",  cfg$gse_id))
+ck_gsea      <- file.path(dirs$out, sprintf("%s_GSEA_results.Rdata",cfg$gse_id))
+ck_masigpro  <- file.path(dirs$out, sprintf("%s_maSigPro.Rdata",    cfg$gse_id))
+ck_tf        <- file.path(dirs$out, sprintf("%s_TFactivity.Rdata",  cfg$gse_id))
+
+## A checkpoint is reused only if it was built from the SAME inputs + settings (`key`,
+## saved inside it as `.ck_key`). Before 2026-10-01 existence alone was enough, so a changed
+## filter or a new human signature was silently ignored. Old checkpoints (no key) recompute once.
+ck_fresh <- function(path, key) {
+  if (!file.exists(path)) return(FALSE)
+  e <- new.env(); load(path, envir = e)
+  if (identical(e$.ck_key, key)) return(TRUE)
+  log_step(sprintf("Checkpoint %s is STALE (inputs or settings changed) - recomputing", basename(path)), cfg$gse_id)
+  FALSE
+}
+
+log_step(sprintf("Output -> %s | platform = %s", dirs$out, cfg$platform), cfg$gse_id)
+```
+
+Config summary:
+
+```{r show-config}
+str(cfg, max.level = 1)
+```
+
+---
+
+# 2. Load and prepare the dataset
+
+```{r parse-data}
+if (!file.exists(ck_pre)) {
+  log_step("Parsing data from GEO (first run - will be cached after this)", cfg$gse_id)
+  parsed <- run_sample_parser(cfg$gse_id, raw_data_dir = "data")
+  save(list = names(parsed), envir = list2env(parsed), file = ck_pre)
+  log_step(sprintf("Checkpoint saved: %s", ck_pre), cfg$gse_id)
+} else {
+  log_step(sprintf("Loading checkpoint: %s", ck_pre), cfg$gse_id)
+  load(ck_pre)
+  parsed <- as.list(environment())   # reconstruct parsed list from loaded vars
+}
+
+exprSet     <- parsed$exprSet
+sample_anno <- parsed$sample_anno
+
+## microarray parsers also return group_list / genotype_list / timepoint_list
+group_list     <- parsed$group_list
+genotype_list  <- parsed$genotype_list
+timepoint_list <- parsed$timepoint_list
+
+log_step(sprintf("Loaded: %d genes x %d samples", nrow(exprSet), ncol(exprSet)), cfg$gse_id)
+```
+
+---
+
+# 2.5 PCA check - do Sex and tissue origin jointly drive expression? (RNA-seq only)
+
+For RNA-seq datasets, right after extracting the count matrix (and BEFORE DE), run a
+PCA on raw counts and formally test whether Sex and tissue origin together explain a
+significant share of global expression variance. Skipped for microarray data and a
+no-op when the requested factor columns are absent.
+
+```{r pca-origin-check, eval=!INTEGRATED && !is_micro}
+origin_factors <- cfg$pca_origin_factors %||% c("Sex", "Tissue")
+
+origin_chk <- qc_pca_origin_check(
+  counts      = exprSet,
+  sample_anno = sample_anno,
+  plots_dir   = dirs$plots,
+  factors     = origin_factors
+)
+
+if (!is.null(origin_chk)) {
+  write.csv(origin_chk$test_table,
+            file.path(dirs$out, sprintf("%s_PCA_origin_test.csv", cfg$gse_id)),
+            row.names = FALSE)
+  log_step(sprintf("PCA origin-check saved (%s)", origin_chk$test_used), cfg$gse_id)
+  knitr::kable(origin_chk$test_table,
+               caption = sprintf("Joint test of %s on expression - %s",
+                                 paste(origin_factors, collapse = " x "),
+                                 origin_chk$test_used))
+  origin_chk$plot
+} else {
+  log_step("PCA origin-check skipped (factor columns absent).", cfg$gse_id)
+}
+```
+
+---
+
+# 3. Differential expression
+
+DESeq2 for RNA-seq, limma for microarray - chosen automatically from cfg$platform.
+Both branches write a unified DEG table plus a <gse>_DE_results.csv. If the checkpoint
+already exists it is loaded and DE is skipped to save time.
+
+```{r run-de}
+## Low-count filter, same rule as the human DESeq2 template's form: >= min_count counts in
+## >= min_frac of the samples in the model (minimum 3). Mouse uses min_frac = 0.10 (configs;
+## user decision 2026-10-01). Legacy configs with a fixed min_samples still work.
+.min_samples <- if (!is.null(cfg$min_frac)) max(3, floor(cfg$min_frac * ncol(exprSet))) else cfg$min_samples
+if (!is_micro) log_step(sprintf("Low-count filter: >= %s counts in >= %d of %d samples",
+                                cfg$min_count, .min_samples, ncol(exprSet)), cfg$gse_id)
+.de_key <- list(platform = cfg$platform, design = cfg$design, contrast = cfg$contrast,
+                contrast_string = cfg$contrast_string, ref = cfg$reference_level,
+                min_count = cfg$min_count, min_samples = .min_samples, transform = cfg$transform,
+                batch_col = cfg$batch_col, samples = colnames(exprSet), genes = nrow(exprSet))
+if (!ck_fresh(ck_de, .de_key)) {
+  if (is_micro) {
+    log_step("Running limma (first run - will be cached after this)", cfg$gse_id)
+    de  <- run_limma(
+      exprSet         = exprSet,
+      group_list      = group_list,
+      contrast_string = cfg$contrast_string
+    )
+    DEG <- de$nrDEG
+  } else {
+    log_step("Running DESeq2 (first run - will be cached after this)", cfg$gse_id)
+    de  <- run_deseq2(
+      exprSet         = exprSet,
+      sample_anno     = sample_anno,
+      design          = cfg$design,
+      contrast        = cfg$contrast,
+      reference_level = cfg$reference_level,
+      min_count       = cfg$min_count,
+      min_samples     = .min_samples,
+      transform       = cfg$transform,
+      batch_col       = cfg$batch_col
+    )
+    DEG <- de$DEG_DEseq2
+  }
+  .ck_key <- .de_key
+  save(de, DEG, .ck_key, file = ck_de)
+  write.csv(DEG,
+            file.path(dirs$out, sprintf("%s_DE_results.csv", cfg$gse_id)),
+            row.names = TRUE)
+  log_step(sprintf("Checkpoint saved: %s", ck_de), cfg$gse_id)
+} else {
+  log_step(sprintf("Loading checkpoint: %s", ck_de), cfg$gse_id)
+  load(ck_de)
+  ## Backwards-compat: older checkpoints saved DEG_DEseq2 / nrDEG, not DEG.
+  if (!exists("DEG")) {
+    DEG <- if (exists("DEG_DEseq2")) DEG_DEseq2 else if (exists("nrDEG")) nrDEG else NULL
+  }
+}
+
+log_step(sprintf("DE genes (post NA-filter): %d", nrow(DEG)), cfg$gse_id)
+head(DEG)
+```
+
+```{r de-thresholds}
+## Unified column names + DEG-calling thresholds.
+## Per request: |log2FC| > 0.263 AND padj < 0.05 for ALL datasets
+## (defaults below; overridable per-dataset in the YAML).
+lfc_col     <- if (is_micro) (cfg$lfc_col  %||% "logFC")     else "log2FoldChange"
+pval_col    <- if (is_micro) (cfg$pval_col %||% "adj.P.Val") else "padj"
+lfc_cutoff  <- cfg$lfc_cutoff  %||% 0.263
+padj_cutoff <- cfg$padj_cutoff %||% 0.05
+
+keep_sig <- !is.na(DEG[[pval_col]]) &
+            DEG[[pval_col]] < padj_cutoff &
+            abs(DEG[[lfc_col]]) > lfc_cutoff
+DEG_sig  <- DEG[keep_sig, , drop = FALSE]
+DEG_up   <- rownames(DEG_sig)[DEG_sig[[lfc_col]] > 0]
+DEG_down <- rownames(DEG_sig)[DEG_sig[[lfc_col]] < 0]
+
+write.csv(DEG_sig,
+          file.path(dirs$out, sprintf("%s_DE_significant.csv", cfg$gse_id)),
+          row.names = TRUE)
+
+log_step(sprintf("Significant DEGs (|%s| > %g, %s < %g): %d  (UP %d / DOWN %d)",
+                 lfc_col, lfc_cutoff, pval_col, padj_cutoff,
+                 nrow(DEG_sig), length(DEG_up), length(DEG_down)), cfg$gse_id)
+```
+
+---
+
+# 4. QC visualizations
+
+```{r qc-suite, fig.show='hold'}
+## RNA-seq: use ComBat-corrected (if any) or rlog counts. Microarray: normalised exprSet.
+expr_for_qc <- if (is_micro) {
+  exprSet
+} else if (!is.null(de$combat_transformed_data)) {
+  de$combat_transformed_data
+} else {
+  de$rlog_counts
+}
+
+## GSE18597 has a genotype x timepoint design - give pheatmap fixed annotation colours.
+ann_colors <- NULL
+if (run_gse18597) {
+  ann_colors <- list(
+    Genotype  = c(WT = "#1f77b4", SOD1 = "#ff7f0e"),
+    Timepoint = c(D28 = "#66c2a5", D42 = "#fc8d62", D56 = "#8da0cb",
+                  D70 = "#e78ac3", D98 = "#a6d854", D112 = "#ffd92f",
+                  D126 = "#e5c494")
+  )
+}
+
+qc_res <- run_qc_suite(
+  expr_mat         = expr_for_qc,
+  sample_anno      = sample_anno,
+  plots_dir        = dirs$plots,
+  ann_colors       = ann_colors,
+  pca_color_by     = cfg$pca_color_by %||% "Group",
+  extra_pca_by     = cfg$extra_pca_by,
+  umap_n_neighbors = cfg$umap_n_neighbors
+)
+```
+
+---
+
+# 5. Volcano plot
+
+```{r volcano}
+vol <- make_volcano(
+  deg_df       = DEG,
+  plots_dir    = dirs$plots,
+  lfc_col      = lfc_col,
+  pval_col     = pval_col,
+  lfc_cutoff   = lfc_cutoff,
+  padj_cutoff  = padj_cutoff,
+  title_prefix = sprintf("%s -- %s", cfg$gse_id, cfg$contrast_label)
+)
+vol$plot
+```
+
+---
+
+# 6. GSEA (KEGG + GO)
+
+```{r prepare-gene-list}
+gl <- prepare_gene_list(
+  deg_df  = DEG,
+  lfc_col = lfc_col,
+  orgdb   = get_org_info(cfg$organism)$orgdb
+)
+```
+
+```{r run-kegg-go}
+.gsea_key <- list(ranked = gl$geneList_entrez, p = cfg$gsea_pvalue_cutoff %||% 0.25, ont = cfg$go_ontology %||% "ALL")
+if (!ck_fresh(ck_gsea, .gsea_key)) {
+  log_step("Running KEGG + GO GSEA (first run - will be cached after this)", cfg$gse_id)
+  gsea_results <- run_kegg_go(
+    geneList_entrez = gl$geneList_entrez,
+    organism        = cfg$organism,
+    pvalueCutoff    = cfg$gsea_pvalue_cutoff %||% 0.25,
+    go_ontology     = cfg$go_ontology %||% "ALL"
+  )
+  .ck_key <- .gsea_key
+  save(gsea_results, gl, .ck_key, file = ck_gsea)
+  write.csv(gsea_results$KEGG_table,
+            file.path(dirs$out, sprintf("%s_GSEA_KEGG.csv", cfg$gse_id)),
+            row.names = FALSE)
+  write.csv(gsea_results$GO_table,
+            file.path(dirs$out, sprintf("%s_GSEA_GO.csv", cfg$gse_id)),
+            row.names = FALSE)
+  log_step(sprintf("Checkpoint saved: %s", ck_gsea), cfg$gse_id)
+} else {
+  log_step(sprintf("Loading checkpoint: %s", ck_gsea), cfg$gse_id)
+  load(ck_gsea)
+  ## gl may have been overwritten by load() - rebuild from saved DEG
+  gl <- prepare_gene_list(
+    deg_df  = DEG,
+    lfc_col = lfc_col,
+    orgdb   = get_org_info(cfg$organism)$orgdb
+  )
+}
+
+log_step(sprintf("GSEA: %d KEGG, %d GO terms",
+                 nrow(gsea_results$KEGG_table),
+                 nrow(gsea_results$GO_table)), cfg$gse_id)
+```
+
+```{r gsea-visualizations}
+viz <- gsea_visualisations(
+  GO_obj         = gsea_results$GO_entrez,
+  go_table       = gsea_results$GO_table,
+  plots_dir      = dirs$plots,
+  gse_id         = cfg$gse_id,
+  contrast_label = cfg$contrast_label,
+  term_filter    = cfg$gsea_term_filter   %||% "extracellular matrix",
+  qvalue_thresh  = cfg$gsea_qvalue_thresh %||% 0.01
+)
+```
+
+---
+
+# 7. Custom GSEA: Matrisome gene set
+
+```{r matrisome-gsea}
+matri <- run_matrisome_gsea(
+  geneList_symbol = gl$geneList_symbol,
+  matrisome_file  = cfg$matrisome_file
+)
+
+## Write the whole / core / associated matrisome GSEA tables. run_matrisome_gsea()
+## computes all three (they are already plotted); previously only the whole set was
+## saved to CSV. All three also go into the dataset bundle (section 9b) read by section 10.
+.write_matri <- function(obj, suffix) {
+  if (!is.null(obj) && nrow(obj@result) > 0)
+    write.csv(obj@result,
+              file.path(dirs$out, sprintf("%s_matrisome_GSEA%s.csv", cfg$gse_id, suffix)),
+              row.names = FALSE)
+}
+.write_matri(matri$gsea_full,  "")            # <gse>_matrisome_GSEA.csv  (whole)
+.write_matri(matri$gsea_core,  "_core")       # <gse>_matrisome_GSEA_core.csv
+.write_matri(matri$gsea_assoc, "_associated") # <gse>_matrisome_GSEA_associated.csv
+
+plot_matrisome_gsea(matri, dirs$plots, cfg$gse_id, cfg$contrast_label)
+```
+
+---
+
+# 8. maSigPro time-course - GSE18597 only
+
+> Mirrors session 7 of the integrated human analysis, restricted to GSE18597.
+> Fits a polynomial time-course model (degree 2) over the SOD1 vs WT progression
+> D28 -> D126 on the **human matrisome DEG signature** (human genes mapped to mouse
+> orthologs), clusters the significant time-course genes, and plots their mean
+> expression profiles across the disease progression.
+> Cached to *_maSigPro.Rdata - re-renders skip the fit.
+
+```{r masigpro-prep, eval=run_gse18597}
+## Restrict maSigPro to the human matrisome DEG signature (mouse orthologs),
+## rather than all significant DEGs. Title-case mapping matches the notebook's TF
+## convention (e.g. CTSL -> Ctsl); a proper ortholog table could refine edge cases.
+## Copied from 1.new_human_analysis/results/GSE153960/primary/de/matrisome_concordant_signature.csv.
+## Missing file = hard stop: the old silent fallback to "all significant DEGs" would have
+## run maSigPro on a completely different gene set without anyone noticing.
+.sig_path <- "input/human_signature_GSE153960.csv"
+if (!file.exists(.sig_path))
+  stop("Missing ", .sig_path, " -- copy matrisome_concordant_signature.csv from ",
+       "1.new_human_analysis/results/GSE153960/primary/de/ (stage 1).")
+.sig147_human <- read.csv(.sig_path, stringsAsFactors = FALSE)$Gene
+stopifnot(length(.sig147_human) > 0)
+cat(sprintf("Human signature: %d genes (from %s)\n", length(.sig147_human), .sig_path))
+.sig147_mouse <- unique(human_to_mouse(.sig147_human))   # ortholog table, not capitalisation
+DEGs_ms <- intersect(.sig147_mouse, rownames(exprSet))
+cat(sprintf("maSigPro input: %d / %d matrisome-signature genes (mouse orthologs) in the expression matrix\n",
+            length(DEGs_ms), length(.sig147_mouse)))
+
+exprSet_masigpro <- as.matrix(exprSet[DEGs_ms, , drop = FALSE])
+
+time_numeric <- as.numeric(gsub("D", "", as.character(timepoint_list)))
+geno_time    <- paste(as.character(genotype_list), as.character(timepoint_list), sep = "_")
+replicate    <- ave(seq_along(geno_time), geno_time, FUN = seq_along)
+
+edesign <- data.frame(
+  Time      = time_numeric,
+  Replicate = replicate,
+  WT        = as.integer(genotype_list == "WT"),
+  SOD1      = as.integer(genotype_list == "SOD1"),
+  row.names = colnames(exprSet_masigpro)
+)
+
+## Key the cache to the matrisome-restricted input so the earlier all-DEG checkpoint
+## (a different, larger gene set) is never reused - otherwise cached `sig` genes would
+## not match `exprSet_masigpro` and the cluster step would go out of bounds.
+ck_masigpro <- file.path(dirs$out, sprintf("%s_maSigPro_matrisome.Rdata", cfg$gse_id))
+```
+
+```{r masigpro-fit, eval=run_gse18597}
+.ms_key <- list(genes = DEGs_ms, edesign = edesign)   # changes when the human signature changes
+if (!ck_fresh(ck_masigpro, .ms_key)) {
+  log_step("Running maSigPro (first run - will be cached after this)", cfg$gse_id)
+  design_ms <- make.design.matrix(edesign, degree = 2,
+                                  time.col   = 1, repl.col = 2,
+                                  group.cols = 3:ncol(edesign))
+  fit  <- p.vector(exprSet_masigpro, design_ms, Q = 0.1,
+                   counts = FALSE, MT.adjust = "BH")
+  tfit <- T.fit(fit, step.method = "backward", alfa = 0.05)
+  sig  <- get.siggenes(tfit, rsq = 0.6, vars = "all")
+  .ck_key <- .ms_key
+  save(fit, tfit, sig, design_ms, .ck_key, file = ck_masigpro)
+  log_step(sprintf("maSigPro: %d significant time-course genes", fit$i), cfg$gse_id)
+} else {
+  log_step(sprintf("Loading maSigPro checkpoint: %s", ck_masigpro), cfg$gse_id)
+  load(ck_masigpro)
+}
+```
+
+```{r masigpro-silhouette, eval=run_gse18597}
+## Choose k on the SAME gene set see.genes() will cluster — the maSigPro-SIGNIFICANT genes,
+## not all input genes (review point 7) — so the selected k matches the clustered set.
+sig_genes_ms <- tryCatch(rownames(sig$sig.genes$sig.profiles), error = function(e) NULL)
+if (is.null(sig_genes_ms) || !length(sig_genes_ms)) sig_genes_ms <- rownames(exprSet_masigpro)
+sig_genes_ms <- intersect(sig_genes_ms, rownames(exprSet_masigpro))
+exprs_sig    <- exprSet_masigpro[sig_genes_ms, , drop = FALSE]
+cat(sprintf("Silhouette computed on %d maSigPro-significant genes (the set see.genes clusters).\n",
+            nrow(exprs_sig)))
+exprs_scaled <- t(scale(t(exprs_sig)))
+kmax      <- min(13, max(2, nrow(exprs_sig) - 1))   # cannot ask for more clusters than genes-1
+ks        <- 2:kmax
+sil_width <- sapply(ks, function(k) {
+  set.seed(123)
+  km <- kmeans(exprs_scaled, centers = k, nstart = 25)
+  mean(silhouette(km$cluster, dist(exprs_scaled))[, 3])
+})
+sil_df <- data.frame(k = ks, mean_silhouette = sil_width)
+
+## Auto-select k: the LARGEST k whose mean silhouette is within `sil_tol` of the best,
+## so a near-tie (e.g. k=2 vs k=3) resolves to the higher k.
+sil_tol <- cfg$masigpro_sil_tol %||% 0.02
+.best   <- max(sil_df$mean_silhouette, na.rm = TRUE)
+k_auto  <- max(sil_df$k[is.finite(sil_df$mean_silhouette) & sil_df$mean_silhouette >= .best - sil_tol])
+cat(sprintf("Auto-selected maSigPro k = %d (largest k within %.2f of the best silhouette %.3f)\n",
+            k_auto, sil_tol, .best))
+
+p_sil <- ggplot(sil_df, aes(x = k, y = mean_silhouette)) +
+  geom_line() + geom_point(size = 3) +
+  geom_vline(xintercept = k_auto, linetype = "dashed", colour = "red") +
+  scale_x_continuous(breaks = sil_df$k) +
+  theme_bw(base_size = 14) +
+  labs(x = "k", y = "Average silhouette width",
+       title = "Optimal k - maSigPro clusters",
+       subtitle = sprintf("dashed red = auto-selected k = %d", k_auto))
+ggsave(file.path(dirs$plots, "masigpro_silhouette.tiff"), p_sil, width = 8, height = 6)
+print(p_sil)
+```
+
+```{r masigpro-clusters, eval=run_gse18597, fig.width=10, fig.height=6}
+K_MASIGPRO <- cfg$masigpro_k %||% k_auto   # auto from silhouette (highest near-optimal k); set cfg$masigpro_k to override
+
+pdf(file.path(dirs$plots, "masigpro_clusters.pdf"), width = 10, height = 8)
+cluster_out <- tryCatch(
+  see.genes(sig$sig.genes, show.fit = TRUE, dis = design_ms$dis,
+            cluster.method = "hclust", cluster.data = 1, k = K_MASIGPRO),
+  error   = function(e) { message("see.genes failed: ", e$message); NULL },
+  finally = dev.off()
+)
+
+if (!is.null(cluster_out)) {
+  cluster_df <- data.frame(gene    = names(cluster_out$cut),
+                           cluster = as.integer(cluster_out$cut))
+  write.csv(cluster_df,
+            file.path(dirs$out, sprintf("%s_maSigPro_gene_clusters.csv", cfg$gse_id)),
+            row.names = FALSE)
+
+  ## Mean expression per cluster over the disease progression (time-course)
+  sample_anno_ms <- data.frame(
+    Genotype  = as.character(genotype_list),
+    Timepoint = as.character(timepoint_list),
+    row.names = colnames(exprSet_masigpro)
+  )
+  ## safety net: keep only clustered genes present in the matrisome expression matrix
+  ## (guards against any stale cache built from a different input gene set)
+  cluster_df <- cluster_df[cluster_df$gene %in% rownames(exprSet_masigpro), , drop = FALSE]
+  exprs_cl <- exprSet_masigpro[cluster_df$gene, , drop = FALSE]
+  exprs_long <- exprs_cl %>%
+    as.data.frame() %>%
+    tibble::rownames_to_column("gene") %>%
+    tidyr::pivot_longer(-gene, names_to = "sample", values_to = "expr") %>%
+    dplyr::left_join(sample_anno_ms %>% tibble::rownames_to_column("sample"), by = "sample") %>%
+    dplyr::left_join(cluster_df, by = "gene")
+
+  summary_df <- exprs_long %>%
+    dplyr::group_by(cluster, Genotype, Timepoint) %>%
+    dplyr::summarise(mean_expr = mean(expr, na.rm = TRUE),
+                     sem_expr  = sd(expr, na.rm = TRUE) / sqrt(dplyr::n()),
+                     .groups   = "drop") %>%
+    dplyr::mutate(Timepoint = factor(Timepoint,
+                     levels = c("D28","D42","D56","D70","D98","D112","D126")))
+
+  p_profiles <- ggplot(summary_df,
+                       aes(x = Timepoint, y = mean_expr,
+                           color = Genotype, group = Genotype)) +
+    geom_line(linewidth = 1) + geom_point(size = 2) +
+    geom_ribbon(aes(ymin = mean_expr - sem_expr,
+                    ymax = mean_expr + sem_expr,
+                    fill = Genotype), alpha = 0.2, color = NA) +
+    facet_wrap(~ cluster, scales = "free_y") +
+    theme_bw(base_size = 14) +
+    labs(x = "Timepoint (disease progression)", y = "Mean expression +/- SEM",
+         title = "maSigPro - cluster expression profiles over disease progression")
+  ggsave(file.path(dirs$plots, "masigpro_cluster_profiles.tiff"),
+         p_profiles, width = 12, height = 6, dpi = 300)
+  print(p_profiles)
+}
+```
+
+## 8.1 GO / KEGG ORA of the largest maSigPro cluster
+
+> Over-representation analysis (GO + KEGG) on the genes of the **largest** time-course
+> cluster (the dominant expression pattern). No `simplify()` is applied; the top 5 terms
+> by adjusted p-value are shown, with each term's **full** member-gene list.
+>
+> Two backgrounds are run and reported **separately**:
+>
+> * **`genomeBG`** — the default whole annotated genome. Because the input genes were
+>   pre-selected from a curated matrisome set, ECM-related terms are expected to rank highly
+>   here, so these results are largely descriptive.
+> * **`signatureBG`** — the universe restricted to the maSigPro-tested signature genes, which
+>   asks what distinguishes this cluster *within* the signature. Stricter and lower-powered
+>   (few or no terms may survive, particularly for KEGG); an empty result is a legitimate
+>   outcome, not an error.
+>
+> Tables and plots are written per cluster **and per background** (`..._GO_ORA_genomeBG`,
+> `..._GO_ORA_signatureBG`, `..._KEGG_ORA_genomeBG`, `..._KEGG_ORA_signatureBG`).
+
+**The section is split into an analysis chunk and a visualisation chunk**, so the figures can be
+re-drawn without re-running any enrichment:
+
+* **8.1a -- analysis.** Runs `enrichGO` / `enrichKEGG` for both backgrounds and saves everything
+  to `<GSE>_maSigPro_cluster<N>_ORA_results.Rdata`, which restores a single object `ora_ms`
+  (`$meta`, `$genomeBG$GO`, `$genomeBG$KEGG`, `$signatureBG$GO`, `$signatureBG$KEGG`). The first
+  line of the chunk checks for that file and **skips the enrichment entirely if it exists** --
+  delete it to force a genuine re-run.
+* **8.1b -- visualisation.** Reads `ora_ms` (loading the `.Rdata` if it is not already in the
+  session) and draws every available background x database. All plot settings are constants at
+  the top of the chunk (`ORA_TOP`, `ORA_MIN_COUNT`, `ORA_TERM_WRAP`, `ORA_GENE_WRAP`,
+  `ORA_TEXT_SIZE`), so changing a number and re-running this one chunk is enough to re-plot.
+
+### 8.1a Analysis - enrichment only (cached)
+
+```{r masigpro-cluster-ora-run, eval=run_gse18597}
+## ANALYSIS ONLY - no plotting here. Produces `ora_ms`, saved to
+## <GSE>_maSigPro_cluster<N>_ORA_results.Rdata. Delete that file to force a real re-run.
+ora_ms <- NULL
+if (exists("cluster_df") && nrow(cluster_df) > 0) {
+  org  <- get_org_info(cfg$organism)
+  csz  <- sort(table(cluster_df$cluster), decreasing = TRUE)
+  top_cluster <- as.integer(names(csz)[1])
+  cl_genes    <- cluster_df$gene[cluster_df$cluster == top_cluster]
+  ora_ck <- file.path(dirs$out, sprintf("%s_maSigPro_cluster%d_ORA_results.Rdata",
+                                        cfg$gse_id, top_cluster))
+
+  ## ---- SKIP LINE: reuse the cached enrichment if it is already on disk ------------------
+  .ora_key <- list(genes = cl_genes, universe = DEGs_ms, adjust = "BH-only")   # BH-only filters since 2026-11-01
+  if (ck_fresh(ora_ck, .ora_key)) { message("8.1a: ORA cache found -> loading, enrichment skipped."); load(ora_ck) } else {
+
+    cat(sprintf("Largest maSigPro cluster = %d (%d genes); running GO + KEGG ORA.\n",
+                top_cluster, length(cl_genes)))
+    map <- tryCatch(convert_gene_ids(cl_genes, orgdb = org$orgdb, from = "SYMBOL", to = "ENTREZID"),
+                    error = function(e) { message("ID conversion failed: ", e$message); NULL })
+    ez  <- if (!is.null(map)) unique(map$ENTREZID) else character(0)
+
+    ## Signature-restricted universe = the maSigPro-TESTED genes mapped to Entrez.
+    uni_map     <- tryCatch(convert_gene_ids(DEGs_ms, orgdb = org$orgdb,
+                                             from = "SYMBOL", to = "ENTREZID"),
+                            error = function(e) NULL)
+    universe_ez <- if (!is.null(uni_map)) unique(uni_map$ENTREZID) else NULL
+    cat(sprintf("Backgrounds: genomeBG = whole genome (default) | signatureBG = %s\n",
+                if (is.null(universe_ez)) "unavailable (mapping failed) - skipped"
+                else paste0(length(universe_ez), " tested signature genes")))
+
+    ## Run BOTH backgrounds and keep them separate.
+    ##  - genomeBG   : standard genome background; ECM terms expected to rank high (descriptive).
+    ##  - signatureBG: universe = tested signature; asks what distinguishes the cluster WITHIN
+    ##                 the signature. Stricter/lower-powered - an empty result is legitimate.
+    enrich_one <- function(bg_tag, uni) {
+      go <- tryCatch(clusterProfiler::enrichGO(ez, OrgDb = org$orgdb, keyType = "ENTREZID",
+                        ont = "ALL", universe = uni, minGSSize = 3,
+                        pvalueCutoff = 0.1, qvalueCutoff = 1, pAdjustMethod = "BH", readable = TRUE),   # BH < 0.1; Storey q filter off (2026-11-01)
+                     error = function(e) { message("enrichGO (", bg_tag, ") failed: ", e$message); NULL })
+      kg <- tryCatch({
+        k <- clusterProfiler::enrichKEGG(ez, organism = org$kegg, universe = uni,
+                                         minGSSize = 3, pvalueCutoff = 0.05, qvalueCutoff = 1, pAdjustMethod = "BH")
+        if (!is.null(k)) DOSE::setReadable(k, OrgDb = org$orgdb, keyType = "ENTREZID") else NULL
+      }, error = function(e) { message("enrichKEGG (", bg_tag, ") failed: ", e$message); NULL })
+      cat(sprintf("  %-12s GO: %s | KEGG: %s\n", bg_tag,
+                  if (is.null(go)) "failed" else paste0(nrow(as.data.frame(go)), " terms"),
+                  if (is.null(kg)) "failed" else paste0(nrow(as.data.frame(kg)), " terms")))
+      list(GO = go, KEGG = kg)
+    }
+
+    if (length(ez) >= 3) {
+      ora_ms <- list(
+        meta = list(gse = cfg$gse_id, cluster = top_cluster, n_genes = length(cl_genes),
+                    genes = cl_genes, entrez = ez, universe = universe_ez,
+                    params = list(ont = "ALL", minGSSize = 3, GO_BH = 0.1, GO_q = "off",
+                                  KEGG_p = 0.05, simplify = FALSE),
+                    built = Sys.time()),
+        genomeBG    = enrich_one("genomeBG", NULL),
+        signatureBG = if (!is.null(universe_ez)) enrich_one("signatureBG", universe_ez) else NULL)
+      .ck_key <- .ora_key
+      save(ora_ms, .ck_key, file = ora_ck)
+      cat("8.1a: enrichment cached -> ", ora_ck, "\n", sep = "")
+    } else {
+      cat("Too few mapped genes (", length(ez), ") for ORA.\n", sep = "")
+    }
+  }
+}
+```
+
+### 8.1b Visualisation - re-plot without re-running enrichment
+
+```{r masigpro-cluster-ora-plot, eval=run_gse18597, fig.width=11, fig.height=9}
+## PLOTTING ONLY. Change any constant below and re-run THIS chunk alone to re-draw.
+ORA_TOP       <- 6     # terms shown per panel
+ORA_MIN_COUNT <- 3     # drop terms with fewer than this many cluster genes
+ORA_TERM_WRAP <- 22    # wrap width for the term name on the y axis
+ORA_GENE_WRAP <- 60    # wrap width for the member-gene list drawn inside the bar
+ORA_TEXT_SIZE <- 4     # size of that gene list
+
+## Reload from disk if the analysis chunk was not run in this session.
+if (!exists("ora_ms") || is.null(ora_ms)) {
+  .cand <- Sys.glob(file.path(dirs$out, sprintf("%s_maSigPro_cluster*_ORA_results.Rdata", cfg$gse_id)))
+  if (length(.cand)) { load(.cand[1]); message("8.1b: loaded ", basename(.cand[1])) }
+}
+
+## barplot of the top-N ORA terms (no simplify), with each term's FULL member-gene list
+## drawn inside the bar.
+draw_ora <- function(obj, ttl, tag, cluster_id,
+                     top = ORA_TOP, min_count = ORA_MIN_COUNT) {
+  if (is.null(obj) || nrow(as.data.frame(obj)) == 0) { cat(ttl, ": no enriched terms.\n"); return(invisible()) }
+  df <- as.data.frame(obj)
+  ## Require at least `min_count` cluster genes per term - drops 1-2 gene terms, which are
+  ## unstable and dominated by very small annotation sets.
+  .n_all <- nrow(df)
+  df <- df[!is.na(df$Count) & df$Count >= min_count, , drop = FALSE]
+  cat(sprintf("%s: %d/%d terms retained (Count >= %d).\n", ttl, nrow(df), .n_all, min_count))
+  if (!nrow(df)) { cat(ttl, ": no terms with >= ", min_count, " genes.\n", sep = ""); return(invisible()) }
+  ## Defensive write: ensure the directory exists, and never let a locked/unwritable file
+  ## (e.g. the CSV still open in Excel) abort the whole render - warn and carry on plotting.
+  .csv <- file.path(dirs$out, sprintf("%s_maSigPro_cluster%d_%s.csv", cfg$gse_id, cluster_id, tag))
+  dir.create(dirname(.csv), recursive = TRUE, showWarnings = FALSE)
+  ok <- tryCatch({ write.csv(df, .csv, row.names = FALSE); TRUE },
+                 error = function(e) { warning("Could not write ", .csv, " (", conditionMessage(e),
+                   "). Is the file open in another program? Skipping this CSV.", call. = FALSE); FALSE })
+  if (ok) cat("  saved -> ", .csv, "\n", sep = "")
+  d <- utils::head(df[order(df$p.adjust), , drop = FALSE], top)
+  ## FULL member-gene list per term (no truncation), wrapped onto multiple lines
+  gene_lab <- function(gid) {
+    v <- unlist(strsplit(gid, "/")); v <- v[nzchar(v)]
+    paste(strwrap(paste(v, collapse = ", "), width = ORA_GENE_WRAP), collapse = "\n")
+  }
+  d$genes  <- vapply(as.character(d$geneID), gene_lab, character(1))
+  n_lines  <- vapply(strsplit(d$genes, "\n"), length, integer(1))   # scale height to label size
+  d$Description <- factor(d$Description, levels = rev(unique(d$Description)))
+  p <- ggplot(d, aes(x = -log10(p.adjust), y = Description)) +
+    geom_col(aes(fill = Count)) +
+    geom_text(aes(x = 0, label = genes), hjust = 0, vjust = 0.5,
+              size = ORA_TEXT_SIZE, colour = "grey10", lineheight = 0.9) +
+    scale_y_discrete(labels = \(x) str_wrap(x, width = ORA_TERM_WRAP)) +
+    scale_fill_gradient(low = "#c6dbef", high = "#4292c6", name = "Count") +
+    labs(title = ttl, x = "-log10(adjusted p)", y = NULL) +
+    theme_bw(base_size = 18)
+  ggsave(file.path(dirs$plots, sprintf("%s_maSigPro_cluster%d_%s.tiff", cfg$gse_id, cluster_id, tag)),
+         p, width = 9, height = max(5, 0.25 * sum(n_lines) + 0.8 * nrow(d)), dpi = 300, limitsize = FALSE)
+  print(p)
+}
+
+if (is.null(ora_ms)) {
+  cat("8.1b: no ORA results available - run 8.1a first.\n")
+} else {
+  cl_id <- ora_ms$meta$cluster
+  cat(sprintf("Plotting ORA for cluster %d (%d genes), built %s\n",
+              cl_id, ora_ms$meta$n_genes, format(ora_ms$meta$built, "%Y-%m-%d %H:%M")))
+  for (bg_tag in c("genomeBG", "signatureBG")) {
+    res <- ora_ms[[bg_tag]]
+    if (is.null(res)) { cat("\n---- ", bg_tag, ": not available ----\n", sep = ""); next }
+    cat(sprintf("\n---- Background: %s ----\n", bg_tag))
+    for (db in c("GO", "KEGG"))
+      draw_ora(res[[db]],
+               sprintf("%s ORA - cluster %d (top %d, %s)", db, cl_id, ORA_TOP, bg_tag),
+               paste0(db, "_ORA_", bg_tag), cluster_id = cl_id)
+  }
+}
+```
+
+---
+
+# 9. TF activity inference (CollecTRI + ULM) - GSE18597 only
+
+> Mirrors session 8 of the integrated human analysis, restricted to GSE18597.
+> Infers TF activity with CollecTRI regulons (mouse) scored by ULM -- the same resource and method
+> as the human arm -- for the human candidate upstream regulators, read from `TF_FOREST` in
+> 1.new_human_analysis/R/config.R so the two arms always use the same list -- mapped to mouse
+> orthologs. Since 2026-10-03 (human gated ORA FDR < 0.05, hit in all four human datasets):
+> IRF8, NFATC2, SMAD4, SPI1 (matrisome-DEG regulon ORA) and IRF8, RUNX1, SPI1 (per-region DEG ORA).
+> RUNX1 was dropped from both arms on 2026-11-09 (user decision), leaving IRF8, NFATC2, SMAD4, SPI1.
+> TF activity is plotted following the disease time-course (WT vs SOD1, D28 -> D126).
+> The TF -> target networks are drawn for the same TFs. Cached to *_TFactivity.Rdata.
+
+```{r tf-list, eval=run_gse18597}
+## Human candidate upstream regulators (UPPERCASE), taken from the human config so the mouse
+## arm can never drift from it; the hard-coded copy is only a fallback if that file is missing.
+.hcfg <- file.path("..", "1.new_human_analysis", "R", "config.R")
+tf_focus_upper <- if (file.exists(.hcfg)) { .e <- new.env(); sys.source(.hcfg, envir = .e); .e$TF_FOREST } else
+  c("IRF8", "NFATC2", "SMAD4", "SPI1")
+## which human ORA query selected each TF (for the plot labels)
+tf_query <- c(IRF8 = "matrisome + per-region DEG", SPI1 = "matrisome + per-region DEG",
+              NFATC2 = "matrisome DEG", SMAD4 = "matrisome DEG", RUNX1 = "per-region DEG")
+cat("Human TFs:", paste(tf_focus_upper, collapse = ", "), if (file.exists(.hcfg)) "(from human config)" else "(fallback list)", "\n")
+
+## Human -> mouse via the ortholog table (review point 6), not capitalisation.
+tf_focus_mouse <- unique(human_to_mouse(tf_focus_upper))
+
+cat("Requested TFs (mouse symbol):", paste(tf_focus_mouse, collapse = ", "), "\n")
+```
+
+```{r tf-activity, eval=run_gse18597}
+## keyed checkpoint: a changed TF list (or expression matrix) recomputes instead of reusing old TFs
+## CollecTRI regulons + ULM -- the SAME regulons and method as the human arm
+## (1.new_human_analysis stage 5); switched from DoRothEA + VIPER on 2026-10-03.
+## Regulons: the HUMAN CollecTRI regulons of the selected TFs, TFs and targets mapped to mouse
+## with the project ortholog table (human_to_mouse, babelgene). OmnipathR's pre-translated mouse
+## CollecTRI drops RUNX1 entirely (human: 197 targets), so translating ourselves keeps every
+## selected TF and makes the mouse and human regulons identical up to orthology.
+## ULM scores each TF on its own, so restricting the network to these TFs gives the same scores
+## as a genome-wide run.
+## expr = content hash of the matrix (values + gene and sample names): with only the sample
+## names and row count, a changed value or gene name kept the old scores (review E05, 2026-11-03)
+.tf_key <- list(tfs = sort(tf_focus_mouse), resource = "CollecTRI-human->mouse", method = "ulm", minsize = 5,
+                samples = colnames(exprSet), genes = nrow(exprSet),
+                expr = digest::digest(as.matrix(exprSet), algo = "xxhash64"))
+if (!ck_fresh(ck_tf, .tf_key)) {
+  log_step("Inferring TF activity with CollecTRI + ULM (first run - cached after)", cfg$gse_id)
+
+  .h <- decoupleR::get_collectri(organism = "human", split_complexes = FALSE)
+  .h <- .h[.h$source %in% tf_focus_upper, , drop = FALSE]
+  tf_net <- data.frame(source = human_to_mouse(.h$source), target = human_to_mouse(.h$target),
+                       mor = .h$mor, stringsAsFactors = FALSE)
+  tf_net <- tf_net[!is.na(tf_net$target) & !duplicated(tf_net[, c("source", "target")]), ]
+  cat(sprintf("Human CollecTRI regulons of %d TFs -> %d mouse TF-target edges\n",
+              length(unique(.h$source)), nrow(tf_net)))
+
+  available_tfs <- intersect(tf_focus_mouse, unique(tf_net$source))
+  cat(sprintf("%d / %d requested TFs have a CollecTRI regulon: %s\n",
+              length(available_tfs), length(tf_focus_mouse),
+              paste(available_tfs, collapse = ", ")))
+
+  TF_MINSIZE <- 5                                   # as in the human arm
+  usable_tfs <- tf_net %>%
+    dplyr::filter(source %in% available_tfs, target %in% rownames(exprSet)) %>%
+    dplyr::count(source) %>%
+    dplyr::filter(n >= TF_MINSIZE) %>%
+    dplyr::pull(source)
+  cat(sprintf("%d TFs have >=%d targets in the expression matrix: %s\n",
+              length(usable_tfs), TF_MINSIZE, paste(usable_tfs, collapse = ", ")))
+  stopifnot(length(usable_tfs) >= 2)
+
+  filtered_net <- tf_net %>% dplyr::filter(source %in% usable_tfs)
+
+  tf_act <- decoupleR::run_ulm(
+    mat = as.matrix(exprSet), net = filtered_net,
+    .source = "source", .target = "target", .mor = "mor", minsize = TF_MINSIZE
+  )
+  tf_mat <- tf_act %>%
+    dplyr::filter(statistic == "ulm") %>%
+    dplyr::select(source, condition, score) %>%
+    tidyr::pivot_wider(names_from = condition, values_from = score) %>%
+    tibble::column_to_rownames("source") %>% as.matrix()
+
+  .ck_key <- .tf_key
+  save(tf_net, filtered_net, tf_act, tf_mat, usable_tfs, available_tfs, .ck_key,
+       file = ck_tf)
+  log_step(sprintf("Checkpoint saved: %s", ck_tf), cfg$gse_id)
+} else {
+  log_step(sprintf("Loading TF-activity checkpoint: %s", ck_tf), cfg$gse_id)
+  load(ck_tf)
+}
+```
+
+```{r tf-timecourse, eval=run_gse18597, fig.width=13, fig.height=4.4}
+## facet strip = mouse TF + the human ORA query that selected it; width scales with the TF count
+tf_strip <- function(x) paste0(x, "\n(", ifelse(is.na(tf_query[toupper(x)]), "", tf_query[toupper(x)]), ")")
+TF_PLOT_W <- max(6, 2.7 * nrow(tf_mat))
+tp_levels <- c("D28","D42","D56","D70","D98","D112","D126")
+sample_meta <- data.frame(
+  Sample    = colnames(exprSet),
+  Genotype  = as.character(genotype_list),
+  Timepoint = factor(as.character(timepoint_list), levels = tp_levels),
+  row.names = colnames(exprSet)
+)
+
+tf_long <- tf_mat %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("TF") %>%
+  tidyr::pivot_longer(-TF, names_to = "Sample", values_to = "Activity") %>%
+  dplyr::left_join(sample_meta, by = "Sample")
+
+tf_summary <- tf_long %>%
+  dplyr::group_by(TF, Genotype, Timepoint) %>%
+  dplyr::summarise(mean_act = mean(Activity, na.rm = TRUE),
+                   sem_act  = sd(Activity, na.rm = TRUE) / sqrt(dplyr::n()),
+                   .groups  = "drop")
+
+write.csv(tf_summary,
+          file.path(dirs$out, sprintf("%s_TF_activity_timecourse.csv", cfg$gse_id)),
+          row.names = FALSE)
+
+p_tf_time <- ggplot(tf_summary,
+                    aes(x = Timepoint, y = mean_act,
+                        color = Genotype, group = Genotype)) +
+  geom_line(linewidth = 0.9) + geom_point(size = 1.8) +
+  geom_ribbon(aes(ymin = mean_act - sem_act, ymax = mean_act + sem_act,
+                  fill = Genotype), alpha = 0.18, color = NA) +
+  facet_wrap(~ TF, scales = "free_y", nrow = 1, labeller = as_labeller(tf_strip)) +
+  scale_color_manual(values = c(WT = "#1f77b4", SOD1 = "#d62728")) +
+  scale_fill_manual(values  = c(WT = "#1f77b4", SOD1 = "#d62728")) +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "Timepoint (disease progression)", y = "TF activity (ULM score, mean +/- SEM)",
+       title = "CollecTRI TF activity (ULM) across the SOD1 disease time-course - GSE18597")
+ggsave(file.path(dirs$plots, "TF_activity_timecourse.tiff"),
+       p_tf_time, width = TF_PLOT_W, height = 4.4, dpi = 300, limitsize = FALSE)
+print(p_tf_time)
+```
+
+```{r tf-expression-timecourse, eval=run_gse18597, fig.width=13, fig.height=4.4}
+## Same TFs as the activity facet plot, but showing each TF's own EXPRESSION across the
+## disease time-course (WT vs SOD1). Same visual style; exported to separate files.
+## every requested TF that is measured -- including TFs without a CollecTRI regulon (no activity
+## score, e.g. Runx1), whose expression can still be followed
+tf_set <- tf_focus_mouse
+tf_expr_genes <- intersect(tf_set, rownames(exprSet))
+cat(sprintf("TF expression time-course: %d / %d TFs present as measured genes%s\n",
+            length(tf_expr_genes), length(tf_set),
+            if (length(setdiff(tf_set, tf_expr_genes)))
+              paste0(" (absent: ", paste(setdiff(tf_set, tf_expr_genes), collapse = ", "), ")") else ""))
+
+expr_long <- exprSet[tf_expr_genes, , drop = FALSE] %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("TF") %>%
+  tidyr::pivot_longer(-TF, names_to = "Sample", values_to = "Expression") %>%
+  dplyr::left_join(sample_meta, by = "Sample")
+
+expr_summary <- expr_long %>%
+  dplyr::group_by(TF, Genotype, Timepoint) %>%
+  dplyr::summarise(mean_expr = mean(Expression, na.rm = TRUE),
+                   sem_expr  = sd(Expression, na.rm = TRUE) / sqrt(dplyr::n()),
+                   .groups   = "drop")
+
+write.csv(expr_summary,
+          file.path(dirs$out, sprintf("%s_TF_expression_timecourse.csv", cfg$gse_id)),
+          row.names = FALSE)
+
+p_tf_expr <- ggplot(expr_summary,
+                    aes(x = Timepoint, y = mean_expr,
+                        color = Genotype, group = Genotype)) +
+  geom_line(linewidth = 0.9) + geom_point(size = 1.8) +
+  geom_ribbon(aes(ymin = mean_expr - sem_expr, ymax = mean_expr + sem_expr,
+                  fill = Genotype), alpha = 0.18, color = NA) +
+  facet_wrap(~ TF, scales = "free_y", nrow = 1, labeller = as_labeller(tf_strip)) +
+  scale_color_manual(values = c(WT = "#1f77b4", SOD1 = "#d62728")) +
+  scale_fill_manual(values  = c(WT = "#1f77b4", SOD1 = "#d62728")) +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "Timepoint (disease progression)", y = "TF expression (normalized, mean +/- SEM)",
+       title = "TF expression across the SOD1 disease time-course - GSE18597")
+ggsave(file.path(dirs$plots, "TF_expression_timecourse.tiff"),
+       p_tf_expr, width = max(6, 2.7 * length(tf_expr_genes)), height = 4.4, dpi = 300, limitsize = FALSE)
+print(p_tf_expr)
+```
+
+```{r tf-heatmap, eval=run_gse18597, fig.width=11, fig.height=6}
+ord <- order(sample_meta$Genotype, sample_meta$Timepoint)
+ann_col <- sample_meta[ord, c("Genotype", "Timepoint"), drop = FALSE]
+tiff(file.path(dirs$plots, "TF_activity_heatmap.tiff"),
+     width = 2200, height = 1200, res = 150)
+pheatmap(tf_mat[, rownames(ann_col), drop = FALSE],
+         cluster_rows = TRUE, cluster_cols = FALSE,
+         color = colorRampPalette(c("blue","white","red"))(50),
+         annotation_col = ann_col,
+         main = "TF activity (CollecTRI ULM) - GSE18597", fontsize = 11, border_color = NA)
+dev.off()
+pheatmap(tf_mat[, rownames(ann_col), drop = FALSE],
+         cluster_rows = TRUE, cluster_cols = FALSE,
+         color = colorRampPalette(c("blue","white","red"))(50),
+         annotation_col = ann_col,
+         main = "TF activity (CollecTRI ULM) - GSE18597", fontsize = 11, border_color = NA)
+```
+
+```{r tf-network, eval=run_gse18597, fig.width=12, fig.height=9}
+MAX_TARGETS <- cfg$tf_network_max_targets %||% 40
+
+build_tf_net <- function(tf, net, universe, max_targets = MAX_TARGETS) {
+  edges <- net %>%
+    dplyr::filter(source == tf, target %in% universe) %>%
+    dplyr::transmute(from = source, to = target,
+                     sign = ifelse(mor >= 0, "activation", "repression")) %>%
+    dplyr::distinct(from, to, .keep_all = TRUE)
+  n_total <- nrow(edges)
+  if (n_total == 0)
+    return(ggplot() + theme_void() + labs(title = sprintf("%s: no targets", tf)))
+  if (n_total > max_targets) edges <- edges[seq_len(max_targets), ]
+  nodes <- tibble::tibble(name = c(tf, setdiff(unique(edges$to), tf))) %>%
+    dplyr::mutate(type = ifelse(name == tf, "TF", "target"))
+  g <- tidygraph::tbl_graph(nodes = nodes, edges = edges, directed = TRUE)
+  ggraph(g, layout = "star") +
+    geom_edge_link(aes(edge_colour = sign), alpha = 0.7,
+                   arrow = arrow(length = unit(1.5, "mm")), end_cap = circle(2, "mm")) +
+    geom_node_point(aes(color = type, size = type)) +
+    geom_node_text(aes(label = name), size = 2.4, check_overlap = TRUE) +
+    scale_edge_colour_manual(values = c(activation = "firebrick",
+                                        repression = "steelblue"), name = "Regulation") +
+    scale_color_manual(values = c(TF = "black", target = "grey55"), guide = "none") +
+    scale_size_manual(values  = c(TF = 5, target = 2.5), guide = "none") +
+    labs(title = sprintf("%s (%d of %d targets in matrix shown)",
+                         tf, min(n_total, max_targets), n_total)) +
+    theme_void(base_size = 9) +
+    theme(plot.title = element_text(hjust = 0.5))
+}
+
+target_universe <- rownames(exprSet)
+net_plots <- lapply(usable_tfs, build_tf_net, net = filtered_net, universe = target_universe)
+names(net_plots) <- usable_tfs
+
+for (tf in usable_tfs) {
+  ggsave(file.path(dirs$plots, sprintf("TF_network_%s.tiff", tf)),
+         net_plots[[tf]], width = 6, height = 5, dpi = 300)
+}
+combined_net <- patchwork::wrap_plots(net_plots, ncol = 3) +
+  patchwork::plot_annotation(
+    title = "CollecTRI TF -> target networks - GSE18597")
+ggsave(file.path(dirs$plots, "TF_networks_combined.tiff"),
+       combined_net, width = 14, height = 4 * ceiling(length(usable_tfs) / 3), dpi = 200)
+print(combined_net)
+```
+
+---
+
+# 9b. Save the dataset bundle (read by section 10)
+
+Everything the integrated section needs from this dataset, in ONE file:
+`results/<GSE>/<GSE>_results_bundle.rds` (DE table with unified columns, GO / KEGG GSEA
+tables, matrisome GSEA whole / core / associated, thresholds, config). Section 10 reads only
+these bundles, never the individual CSVs.
+
+```{r save-bundle}
+.matri_df <- function(obj) if (!is.null(obj) && nrow(obj@result) > 0) as.data.frame(obj@result) else NULL
+bundle <- list(
+  gse_id = cfg$gse_id, contrast_label = cfg$contrast_label, platform = cfg$platform, config = cfg,
+  de = data.frame(symbol = rownames(DEG), log2FoldChange = as.numeric(DEG[[lfc_col]]),
+                  padj = as.numeric(DEG[[pval_col]]), stringsAsFactors = FALSE),
+  de_full = DEG, lfc_col = lfc_col, pval_col = pval_col,
+  lfc_cutoff = lfc_cutoff, padj_cutoff = padj_cutoff,
+  gsea_GO = gsea_results$GO_table, gsea_KEGG = gsea_results$KEGG_table,
+  matrisome = list(Whole = .matri_df(matri$gsea_full), Core = .matri_df(matri$gsea_core),
+                   Associated = .matri_df(matri$gsea_assoc)),
+  built = Sys.time())
+saveRDS(bundle, file.path(dirs$out, sprintf("%s_results_bundle.rds", cfg$gse_id)))
+log_step(sprintf("Bundle saved: %s_results_bundle.rds (%d DE rows)", cfg$gse_id, nrow(bundle$de)), cfg$gse_id)
+```
+
+---
+
+# 10. Integrated cross-dataset ECM family + GSEA (integrated mode only)
+
+Rendered once, after the four per-dataset reports, with
+`params = list(integrated = TRUE)` (`render_all.R` does this). Loads the four dataset bundles
+(section 9b) and draws:
+
+* the ECM-family DEG dotplots (10.2 / 10.3),
+* the human + mouse side-by-side family comparison (10.4) and matrisome-category NES (10.5),
+* the combined GO "extracellular matrix" + matrisome GSEA dotplot (10.6).
+
+Mouse symbols are Title-case; curated human family lists are converted with the ortholog
+table in `R/utils.R`. Human per-gene DE comes from `input/human_DE_<cohort>_<region>.csv`
+(copies of `1.new_human_analysis/results/<cohort>/primary/de/DE_results_full_<region>.csv`).
+Outputs: `results_integrated/`.
+
+## 10.0 Setup
+
+```{r int-setup, eval=INTEGRATED}
+suppressPackageStartupMessages({
+  library(tidyverse); library(patchwork); library(yaml); library(clusterProfiler)
+})
+BiocParallel::register(BiocParallel::SerialParam(), default = TRUE)   # see section 1
+options(stringsAsFactors = FALSE)
+source("R/utils.R")               # %||%, human_to_mouse(), mouse_to_human()
+to_mouse_symbol <- human_to_mouse
+
+RESULTS_DIR <- "results"
+datasets    <- trimws(strsplit(params$datasets, ",")[[1]])
+preferred_order <- c("GSE18597", "GSE135539", "GSE112629", "GSE289729")   # x-axis order
+datasets <- c(intersect(preferred_order, datasets), setdiff(datasets, preferred_order))
+
+OUT_DIR <- "results_integrated"
+PLOTS   <- file.path(OUT_DIR, "plots")
+dir.create(PLOTS, recursive = TRUE, showWarnings = FALSE)
+
+## DEG thresholds: mouse |log2FC| > 0.263 & padj < 0.05 (as per dataset); the human arm
+## calls DEGs at |log2FC| > 0.5 (1.new_human_analysis/R/config.R). Each species is ringed
+## at its OWN threshold.
+PADJ_CUT <- 0.05
+LFC_CUT  <- log2(1.2)
+LFC_CUT_HUMAN <- 0.5
+
+## ---- read the four bundles (section 9b) ----
+bundle_path <- function(g) file.path(RESULTS_DIR, g, sprintf("%s_results_bundle.rds", g))
+miss <- datasets[!file.exists(vapply(datasets, bundle_path, ""))]
+if (length(miss))
+  stop("Missing dataset bundle(s): ", paste(miss, collapse = ", "),
+       "\n  -> render the per-dataset report(s) first (render_all.R does it).")
+bundles <- lapply(setNames(datasets, datasets), function(g) readRDS(bundle_path(g)))
+print(data.frame(dataset = datasets,
+                 built = vapply(bundles, function(b) format(b$built, "%Y-%m-%d %H:%M"), ""),
+                 DE_rows = vapply(bundles, function(b) nrow(b$de), 1L)), row.names = FALSE)
+
+ds_labels <- setNames(vapply(bundles, function(b)
+  if (!is.null(b$contrast_label)) sprintf("%s\n%s", b$gse_id, b$contrast_label) else b$gse_id, ""), datasets)
+```
+
+## 10.1 The four DE tables
+
+```{r int-load-de, eval=INTEGRATED}
+de4 <- do.call(rbind, lapply(datasets, function(g) data.frame(bundles[[g]]$de, dataset = g)))
+de4 <- de4[!is.na(de4$symbol) & de4$symbol != "", c("symbol", "dataset", "log2FoldChange", "padj")]
+cat("DE rows per dataset:\n"); print(table(de4$dataset))
+```
+
+## 10.2 ECM family DEG dotplots (collagens / glycoproteins / proteoglycans / PNN)
+
+```{r int-family-lists, eval=INTEGRATED}
+## Curated family lists (NOT raw matrisome categories), converted to mouse symbols.
+## Collagens by regex (true ColXaY chains), numeric-sorted; PNN from input/PNN_4panels.csv.
+all_syms  <- unique(de4$symbol)
+col_genes <- all_syms[grepl("^Col[0-9]+a[0-9]+$", all_syms, ignore.case = TRUE)]
+col_num   <- function(x)
+  as.integer(sub("(?i)^Col([0-9]+)a.*$", "\\1", x, perl = TRUE)) * 100 +
+  as.integer(sub("(?i)^.*a([0-9]+)$",    "\\1", x, perl = TRUE))
+col_genes <- col_genes[order(col_num(col_genes))]
+
+human_families <- list(
+  "Glycoproteins" = c("FN1",
+                      "LAMA1","LAMA2","LAMA3","LAMA4","LAMA5",
+                      "LAMB1","LAMB2","LAMB3","LAMC1","LAMC2","LAMC3",
+                      "ELN","FBN1","FBN2","FBN3","FBLN1","FBLN2","FBLN5",
+                      "TNC","TNR","TNXB",
+                      "THBS1","THBS2","THBS3","THBS4",
+                      "NID1","NID2"),
+  ## CNS-focused proteoglycans: lecticans -> link proteins -> testicans -> HSPG -> SLRPs
+  "Proteoglycans" = c("ACAN","VCAN","NCAN","BCAN",
+                      "HAPLN1","HAPLN2","HAPLN3","HAPLN4",
+                      "SPOCK1","SPOCK2","SPOCK3",
+                      "HSPG2",
+                      "BGN","DCN","LUM"))
+families <- c(list("Collagens" = col_genes), lapply(human_families, to_mouse_symbol))
+
+pnn_file <- file.path("input", "PNN_4panels.csv")
+if (!file.exists(pnn_file)) pnn_file <- file.path("reference", "PNN_4panels.csv")
+if (file.exists(pnn_file)) {
+  pnn_human <- unique(read.csv(pnn_file, stringsAsFactors = FALSE)$Gene)
+  families[["PNN"]] <- unique(to_mouse_symbol(pnn_human))
+  cat(sprintf("PNN panel: %d genes from %s\n", length(families[["PNN"]]), pnn_file))
+} else message("PNN_4panels.csv not found in input/ or reference/ - PNN panel skipped.")
+fam_levels <- names(families)
+```
+
+```{r int-build-plotdf, eval=INTEGRATED}
+plot_df <- do.call(rbind, lapply(fam_levels, function(ct) {
+  g <- intersect(families[[ct]], all_syms)
+  if (!length(g)) return(NULL)
+  de4 %>% filter(symbol %in% g) %>%
+    transmute(family = ct, gene = symbol, dataset, log2FC = log2FoldChange, padj,
+              neglogp = -log10(pmax(padj, 1e-300)),
+              sig = !is.na(padj) & padj < PADJ_CUT & abs(log2FoldChange) > LFC_CUT)
+}))
+gene_levels <- unique(unlist(lapply(fam_levels, function(ct) intersect(families[[ct]], all_syms)), use.names = FALSE))
+plot_df <- plot_df %>% mutate(family = factor(family, levels = fam_levels),
+                              dataset = factor(dataset, levels = datasets),
+                              gene = factor(gene, levels = rev(gene_levels)))
+write.csv(plot_df, file.path(OUT_DIR, "ECM_family_DEG_dotplot.csv"), row.names = FALSE)
+
+make_dot <- function(df, title = NULL) {
+  ggplot(df, aes(dataset, gene)) +
+    geom_point(aes(color = log2FC, size = neglogp)) +
+    geom_point(data = dplyr::filter(df, sig), aes(size = neglogp),
+               shape = 21, fill = NA, color = "black", stroke = 0.6) +
+    scale_color_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, name = "log2FC") +
+    scale_size_continuous(name = "-log10(padj)", range = c(1, 6)) +
+    scale_x_discrete(labels = ds_labels) +
+    labs(title = title, x = NULL, y = NULL) + theme_bw(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          strip.text.y = element_text(angle = 0, face = "bold"), panel.grid.minor = element_blank())
+}
+```
+
+```{r int-dotplot-faceted, eval=INTEGRATED, fig.width=7, fig.height=12}
+p_all <- make_dot(plot_df, "ECM family DEG - four mouse ALS cohorts") +
+  facet_grid(family ~ ., scales = "free_y", space = "free_y")
+print(p_all)
+ggsave(file.path(PLOTS, "ECM_family_DEG_dotplot_faceted.tiff"), p_all,
+       width = 7, height = max(6, 0.16 * nlevels(plot_df$gene) + 2), dpi = 300, limitsize = FALSE)
+for (ct in fam_levels) {
+  d <- plot_df %>% filter(family == ct) %>% mutate(gene = droplevels(gene))
+  if (!nrow(d)) next
+  ggsave(file.path(PLOTS, sprintf("ECM_family_dotplot_%s.tiff", gsub("[^A-Za-z0-9]", "_", ct))),
+         make_dot(d, sprintf("%s - four mouse ALS cohorts", ct)),
+         width = 6, height = max(2.5, 0.18 * nlevels(d$gene) + 1.5), dpi = 300, limitsize = FALSE)
+}
+cat("Rows (gene x cohort) per family:\n"); print(table(plot_df$family))
+```
+
+## 10.3 Reproducible-only dotplot (main figure)
+
+```{r int-reproducible, eval=INTEGRATED, fig.width=7, fig.height=9}
+min_sig_cols <- 2    # DEG in >= this many of the 4 datasets
+highlight_genes <- to_mouse_symbol(c(
+  "ACAN","VCAN","NCAN","BCAN","HAPLN1","HAPLN2","HAPLN4",
+  "TNR","TNC","MMP2","MMP9","MMP14","ADAMTS4","ADAMTS5",
+  "TIMP1","SPP1","SPARC","AGRN","COL1A1","COL4A1"))
+rep_stats <- plot_df %>% group_by(family, gene) %>%
+  summarise(n_sig_cols = sum(sig, na.rm = TRUE), n_cols = dplyr::n(),
+            same_dir = { s <- sign(log2FC[!is.na(log2FC)]); length(unique(s[s != 0])) <= 1 },
+            .groups = "drop") %>% arrange(family, desc(n_sig_cols))
+write.csv(rep_stats, file.path(OUT_DIR, "ECM_family_reproducibility.csv"), row.names = FALSE)
+keep_genes <- rep_stats$gene[rep_stats$n_sig_cols >= min_sig_cols]
+plot_rep   <- plot_df %>% filter(gene %in% keep_genes) %>% mutate(gene = droplevels(gene))
+cat(sprintf("Reproducible genes (DEG in >= %d of %d datasets): %d of %d\n",
+            min_sig_cols, length(datasets), length(keep_genes), nlevels(plot_df$gene)))
+if (nrow(plot_rep)) {
+  star  <- function(x) ifelse(x %in% highlight_genes, paste0(x, " *"), x)
+  p_rep <- make_dot(plot_rep, sprintf("Reproducible ECM family DEGs (DEG in >= %d/%d cohorts) | * = established ALS/ECM gene",
+                                      min_sig_cols, length(datasets))) +
+    facet_grid(family ~ ., scales = "free_y", space = "free_y") + scale_y_discrete(labels = star)
+  print(p_rep)
+  ggsave(file.path(PLOTS, "ECM_family_DEG_dotplot_reproducible.tiff"), p_rep,
+         width = 7, height = max(4, 0.22 * nlevels(plot_rep$gene) + 2), dpi = 300, limitsize = FALSE)
+} else cat("No genes meet the reproducibility threshold - lower min_sig_cols.\n")
+```
+
+## 10.4 Human + mouse side-by-side family comparison
+
+Human spinal-cord DE (GSE153960 + GSE272626, cervical + lumbar = four columns) next to the four
+mouse cohorts, each mouse gene on the row of its human ortholog (`mouse_to_human()`). Colour =
+log2FC, size = -log10(padj), black ring = DEG at each species' own threshold.
+
+```{r int-human-mouse, eval=INTEGRATED, fig.width=11, fig.height=7}
+.hde <- function(cohort, region) file.path("input", sprintf("human_DE_%s_%s.csv", cohort, region))
+human_de_paths <- c(`Human 153960 cervical` = .hde("GSE153960", "cervical"),
+                    `Human 153960 lumbar`   = .hde("GSE153960", "lumbar"),
+                    `Human 272626 cervical` = .hde("GSE272626", "cervical"),
+                    `Human 272626 lumbar`   = .hde("GSE272626", "lumbar"))
+hmiss <- human_de_paths[!file.exists(human_de_paths)]
+if (length(hmiss)) message("Human DE not found (copy from 1.new_human_analysis stage 1): ", paste(hmiss, collapse = ", "))
+read_human_de <- function(path, label) {
+  if (!file.exists(path)) return(NULL)
+  d <- utils::read.csv(path, stringsAsFactors = FALSE)
+  data.frame(species = "Human", dataset = label, gene = toupper(as.character(d$symbol)),
+             log2FC = suppressWarnings(as.numeric(d$log2FoldChange)),
+             padj = suppressWarnings(as.numeric(d$padj)), stringsAsFactors = FALSE)
+}
+human_de <- do.call(rbind, Map(read_human_de, human_de_paths, names(human_de_paths)))
+
+if (is.null(human_de) || !nrow(human_de)) {
+  cat("No human DE tables found - skipping 10.4 / 10.5.\n")
+} else {
+  mouse_de <- de4 %>% dplyr::transmute(species = "Mouse", dataset = as.character(dataset),
+                                       gene = mouse_to_human(symbol), log2FC = log2FoldChange, padj = padj)
+  mouse_de <- mouse_de[order(mouse_de$dataset, mouse_de$gene, mouse_de$padj), ]
+  mouse_de <- mouse_de[!duplicated(mouse_de[, c("dataset", "gene")]), ]   # 2 mouse -> 1 human: most significant
+  combo <- rbind(human_de, mouse_de)
+  combo <- combo[!is.na(combo$gene) & combo$gene != "", , drop = FALSE]
+  combo$neglogp <- -log10(pmax(combo$padj, 1e-300))
+  combo$sig <- !is.na(combo$padj) & combo$padj < PADJ_CUT &
+               abs(combo$log2FC) > ifelse(combo$species == "Human", LFC_CUT_HUMAN, LFC_CUT)
+  combo$dataset <- ifelse(combo$species == "Mouse", ds_labels[combo$dataset], combo$dataset)
+  combo$dataset <- factor(combo$dataset, levels = unique(c(names(human_de_paths), ds_labels[datasets])))
+  combo$species <- factor(combo$species, levels = c("Human", "Mouse"))
+
+  human_fam <- list(Collagens = toupper(families[["Collagens"]]),
+                    Glycoproteins = human_families[["Glycoproteins"]],
+                    Proteoglycans = human_families[["Proteoglycans"]])
+  if (exists("pnn_human")) human_fam[["PNN"]] <- unique(toupper(pnn_human))
+  for (ct in names(human_fam)) {
+    fg  <- unique(human_fam[[ct]])
+    sub <- combo[combo$gene %in% fg, , drop = FALSE]
+    if (!nrow(sub)) { cat(sprintf("%s: no genes present in either species.\n", ct)); next }
+    sub$gene <- factor(sub$gene, levels = rev(fg[fg %in% sub$gene]))
+    write.csv(sub, file.path(OUT_DIR, sprintf("ECM_family_%s_human_mouse.csv", ct)), row.names = FALSE)
+    p <- ggplot(sub, aes(dataset, gene)) +
+      geom_point(aes(color = log2FC, size = neglogp)) +
+      geom_point(data = dplyr::filter(sub, sig), aes(size = neglogp), shape = 21, fill = NA, color = "black", stroke = 0.6) +
+      scale_color_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, name = "log2FC") +
+      scale_size_continuous(range = c(1, 6), name = "-log10(padj)") +
+      facet_grid(. ~ species, scales = "free_x", space = "free_x") +
+      labs(title = sprintf("%s - human (GSE153960 + GSE272626) vs mouse ALS", ct),
+           subtitle = "colour = log2FC (ALS vs control); size = -log10(padj); black ring = DEG", x = NULL, y = NULL) +
+      theme_bw(base_size = 12) + theme(axis.text.x = element_text(angle = 30, hjust = 1), strip.text = element_text(face = "bold"))
+    ggsave(file.path(PLOTS, sprintf("ECM_family_%s_human_mouse.tiff", ct)), p,
+           width = 8, height = max(3.5, 0.24 * nlevels(droplevels(sub$gene)) + 1.8), dpi = 300, limitsize = FALSE)
+    print(p)
+  }
+}
+```
+
+## 10.5 Matrisome-category enrichment across species (GSEA NES)
+
+Each dataset's ECM response summarised per Naba matrisome category by GSEA on the log2FC
+ranking (NES corrects for set size; a competitive test, so treat FDR marks as indicative).
+
+```{r int-category-nes, eval=INTEGRATED, fig.width=10, fig.height=5}
+CATS <- c("Collagens", "ECM Glycoproteins", "Proteoglycans",
+          "ECM Regulators", "Secreted Factors", "ECM-affiliated Proteins")
+naba_path <- file.path("reference", "Hs_Matrisome_Masterlist_Naba_et_al_2012.csv")
+nes_tab <- NULL
+if (!exists("combo") || !file.exists(naba_path)) {
+  cat("Need the human+mouse table (10.4) and the Naba masterlist - 10.5 skipped.\n")
+} else {
+  nb <- utils::read.csv(naba_path, stringsAsFactors = FALSE, fileEncoding = "UTF-8-BOM")
+  names(nb) <- gsub("[^A-Za-z0-9]+", "_", names(nb))
+  t2g <- data.frame(term = trimws(nb$Matrisome_Category), gene = toupper(trimws(nb$Gene_Symbol)))
+  t2g <- t2g[t2g$term %in% CATS & nzchar(t2g$gene), ]
+  run_cat_gsea <- function(ds) {
+    d <- combo[combo$dataset == ds & !is.na(combo$log2FC) & nzchar(combo$gene), ]
+    d <- d[!duplicated(d$gene), ]; if (nrow(d) < 200) return(NULL)
+    rk <- sort(stats::setNames(d$log2FC, d$gene), decreasing = TRUE)
+    g  <- tryCatch(clusterProfiler::GSEA(rk, TERM2GENE = t2g, minGSSize = 5, maxGSSize = 5000,
+                                         pvalueCutoff = 1, verbose = FALSE, seed = TRUE),
+                   error = function(e) { message("GSEA failed (", ds, "): ", e$message); NULL })
+    if (is.null(g) || !nrow(as.data.frame(g))) return(NULL)
+    r <- as.data.frame(g)
+    data.frame(dataset = ds, category = r$ID, NES = r$NES, pvalue = r$pvalue, p.adjust = r$p.adjust)
+  }
+  set.seed(42)
+  nes_tab <- do.call(rbind, lapply(levels(combo$dataset), run_cat_gsea))
+  if (!is.null(nes_tab) && nrow(nes_tab)) {
+    nes_tab$species <- ifelse(grepl("^Human", nes_tab$dataset), "Human", "Mouse")
+    write.csv(nes_tab, file.path(OUT_DIR, "matrisome_category_NES_human_mouse.csv"), row.names = FALSE)
+    nt <- nes_tab
+    nt$dataset  <- factor(nt$dataset, levels = levels(combo$dataset))
+    nt$category <- factor(nt$category, levels = rev(CATS))
+    nt$lab <- paste0(sprintf("%.2f", nt$NES), ifelse(!is.na(nt$p.adjust) & nt$p.adjust < 0.05, "*", ""))
+    n_hum <- sum(grepl("^Human", levels(combo$dataset)))
+    p_nes <- ggplot(nt, aes(dataset, category, fill = NES)) + geom_tile(color = "white", linewidth = 0.6) +
+      geom_text(aes(label = lab), size = 4) +
+      geom_vline(xintercept = n_hum + 0.5, colour = "grey25", linewidth = 0.9) +
+      scale_fill_gradient2(low = "#2166AC", mid = "grey95", high = "#B2182B", midpoint = 0, na.value = "grey85", name = "NES") +
+      labs(title = "Matrisome-category enrichment (GSEA NES) - human ALS vs mouse models",
+           subtitle = "NES > 0 = category up in disease; * FDR < 0.05; line separates human and mouse", x = NULL, y = NULL) +
+      theme_minimal(base_size = 14) + theme(axis.text.x = element_text(angle = 30, hjust = 1), panel.grid = element_blank())
+    print(p_nes)
+    ggsave(file.path(PLOTS, "matrisome_category_NES_human_mouse.tiff"), p_nes, width = 10, height = 5, dpi = 300)
+  }
+}
+```
+
+## 10.6 GO "extracellular matrix" + matrisome GSEA dotplot
+
+GO GSEA terms whose description contains "extracellular matrix" (shown only where p.adjust <
+0.05) plus the matrisome whole / core / associated GSEA, all from the dataset bundles.
+
+```{r int-go-matrisome, eval=INTEGRATED, fig.width=9, fig.height=8}
+ECM_PADJ <- 0.05
+go_long <- do.call(rbind, lapply(datasets, function(g) {
+  d <- bundles[[g]]$gsea_GO
+  if (is.null(d) || !nrow(d)) return(NULL)
+  hit <- grepl("extracellular matrix", d$Description, ignore.case = TRUE) &
+         !is.na(d$p.adjust) & as.numeric(d$p.adjust) < ECM_PADJ
+  if (!any(hit)) return(NULL)
+  data.frame(dataset = g, Layer = "GO: extracellular matrix", Term = d$Description[hit],
+             NES = as.numeric(d$NES[hit]), p.adjust = as.numeric(d$p.adjust[hit]))
+}))
+matri_long <- do.call(rbind, lapply(datasets, function(g) do.call(rbind, lapply(c("Whole", "Core", "Associated"), function(lab) {
+  d <- bundles[[g]]$matrisome[[lab]]
+  if (is.null(d) || !nrow(d)) { message("No matrisome '", lab, "' GSEA in the ", g, " bundle"); return(NULL) }
+  ## single-set GSEA: p.adjust = pvalue (one test); fall back to pvalue if NA
+  pa <- if (!is.na(d$p.adjust[1])) d$p.adjust[1] else d$pvalue[1]
+  data.frame(dataset = g, Layer = "Matrisome", Term = paste0("Matrisome: ", lab), NES = d$NES[1], p.adjust = pa)
+}))))
+cat(sprintf("GO 'extracellular matrix' dots: %d | matrisome rows: %d\n",
+            if (is.null(go_long)) 0 else nrow(go_long), if (is.null(matri_long)) 0 else nrow(matri_long)))
+
+comb <- rbind(go_long, matri_long)
+if (is.null(comb) || !nrow(comb)) {
+  cat("Nothing to plot.\n")
+} else {
+  comb <- comb[!is.na(comb$NES), , drop = FALSE]
+  comb$neglog10padj <- -log10(pmax(comb$p.adjust, 1e-10))
+  comb$sig <- !is.na(comb$p.adjust) & comb$p.adjust < 0.05
+  comb$dataset <- factor(comb$dataset, levels = datasets)
+  comb$Layer   <- factor(comb$Layer, levels = c("Matrisome", "GO: extracellular matrix"))
+  matri_ord <- c("Matrisome: Whole", "Matrisome: Core", "Matrisome: Associated")
+  go_ord <- names(sort(tapply(comb$NES[comb$Layer == "GO: extracellular matrix"],
+                              comb$Term[comb$Layer == "GO: extracellular matrix"], mean, na.rm = TRUE)))
+  comb$Term <- factor(comb$Term, levels = rev(c(matri_ord, go_ord)))
+  write.csv(comb, file.path(OUT_DIR, "GSEA_combined_GO_matrisome.csv"), row.names = FALSE)
+  p_comb <- ggplot(comb, aes(dataset, Term)) +
+    geom_point(aes(size = neglog10padj, colour = NES)) +
+    geom_point(data = subset(comb, sig), aes(size = neglog10padj), shape = 21, colour = "black", fill = NA, stroke = 1.1) +
+    scale_colour_gradient2(low = "#2166AC", mid = "grey90", high = "#B2182B", midpoint = 0, name = "NES") +
+    scale_size_continuous(range = c(1.5, 7), name = "-log10(p.adjust)") +
+    scale_y_discrete(labels = function(x) stringr::str_wrap(x, width = 30)) +
+    scale_x_discrete(labels = ds_labels) +
+    facet_grid(Layer ~ ., scales = "free_y", space = "free_y", labeller = label_wrap_gen(width = 14)) +
+    labs(title = "GO 'extracellular matrix' (p.adj<0.05) + matrisome GSEA - 4 mouse ALS cohorts",
+         subtitle = "colour = NES, size = -log10(p.adjust); black ring = p.adj<0.05", x = NULL, y = NULL) +
+    theme_bw(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1), axis.text.y = element_text(size = 8),
+          strip.text.y = element_text(angle = 0, face = "bold"), panel.grid.minor = element_blank())
+  print(p_comb)
+  ggsave(file.path(PLOTS, "GSEA_combined_GO_matrisome_dotplot.tiff"), p_comb, width = 9, height = 8, dpi = 300)
+}
+```
+
+## 10.7 Save consolidated output
+
+```{r int-save, eval=INTEGRATED}
+saveRDS(list(datasets = datasets, de4 = de4, plot_df = plot_df, rep_stats = rep_stats,
+             families = families, human_mouse = if (exists("combo")) combo else NULL,
+             category_NES = nes_tab, go_long = go_long, matri_long = matri_long, built = Sys.time()),
+        file.path(OUT_DIR, "integrated_results_bundle.rds"))
+cat("Saved:", file.path(OUT_DIR, "integrated_results_bundle.rds"), "\n")
+```
+
+---
+
+# Session info
+
+```{r session-info, eval=TRUE}
+sessionInfo()
+```

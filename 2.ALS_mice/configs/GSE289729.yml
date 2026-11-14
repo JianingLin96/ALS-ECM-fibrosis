@@ -1,0 +1,28 @@
+## configs/GSE289729.yml
+## Mouse TG vs WT. Small dataset (13 samples).
+
+gse_id:           GSE289729
+platform:         rnaseq
+organism:         mouse
+contrast_label:   "TG vs WT"
+
+design:           "~ Group"
+reference_level:  WT
+contrast:         [Group, TG, WT]
+min_count:        10
+min_frac:         0.10   # >= min_count in >= 10% of samples (min 3); was a fixed min_samples (2026-10-01)
+transform:        rlog
+batch_col:        ~
+
+lfc_cutoff:       0.263
+padj_cutoff:      0.05
+
+go_ontology:      "ALL"
+gsea_pvalue_cutoff: 0.25
+gsea_term_filter: "extracellular matrix"
+gsea_qvalue_thresh: 0.01
+matrisome_file:   "reference/Mm_Matrisome_Masterlist.csv"
+
+pca_color_by:     Group
+extra_pca_by:     ~
+umap_n_neighbors: ~

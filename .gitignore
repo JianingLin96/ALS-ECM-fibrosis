@@ -1,0 +1,36 @@
+# Code-only repository: data, donor-level metadata and generated outputs stay local.
+
+# data, outputs, logs
+**/results/
+**/results_integrated/
+**/logs/
+**/omnipathr-log/
+**/*.Rdata
+**/*.rds
+**/*.html
+**/Rplots.pdf
+**/.Rhistory
+**/.RData
+**/.Rproj.user/
+2.ALS_mice/data/
+2.ALS_mice/input/
+2.ALS_mice/logs_filter10_mouse.txt
+1.new_human_analysis/+*
+
+# human input data and donor-level tables (keep only the cleanup script)
+1.0_human_integration/input_GSE*/*
+!1.0_human_integration/input_GSE153960/
+!1.0_human_integration/input_GSE153960/0.0_GSE153960cleanup.Rmd
+1.0_human_integration/*.csv
+1.0_human_integration/plots/
+
+# internal material
+Literatures/
+comments Chinese/
+AUDIT.md
+1.new_human_analysis/OLD147_vs_NEW142_results.md
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini

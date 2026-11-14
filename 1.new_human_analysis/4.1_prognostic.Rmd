@@ -1,0 +1,338 @@
+---
+title: "4. Duration association -- per-gene Cox and multi-algorithm models (per region)"
+subtitle: "`r params$cohort`"
+date: "`r Sys.Date()`"
+params:
+  cohort: "GSE272626"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+```{r init}
+source("R/packages.R"); source("R/config.R"); source("R/io.R"); source("R/de.R")
+source("R/scoring.R"); source("R/survival.R"); source(file.path(DIR_ROOT_R, "figures.R"))
+set.seed(SEED)
+
+COHORT <- params$cohort
+CFG    <- cohort_cfg(COHORT)
+OUT    <- out_dir(COHORT, "prognostic")
+PLOTS  <- file.path(OUT, "plots"); dir.create(PLOTS, showWarnings = FALSE)
+pkg_report(); config_report()
+check_inputs(c(cohort_export = CFG$rdata,
+               signature_from_discovery = stage_file(SIGNATURE_FROM, "de"),
+               vst_from_stage3 = file.path(out_dir(COHORT, "signature", create = FALSE), "normalized_data.Rdata")),
+             optional = "vst_from_stage3")   # recomputed here if stage 3 has not run
+cat("ML backends:\n"); print(have[c("glmnet", "randomForestSRC", "CoxBoost", "plsRcox", "superpc")])
+print(vapply(c("glmnet", "randomForestSRC", "CoxBoost", "plsRcox", "superpc", "survival"),
+             function(p) as.character(utils::packageVersion(p)), character(1)))
+```
+
+> **Read first.** Expression is postmortem (at death); disease duration is fully observed (every
+> donor an event, no censoring). Everything here is a **cross-sectional association** with
+> duration. C-indices are orientation-safe (`survival::concordance(reverse = TRUE)`) and can fall
+> below 0.5. Models fit on the full region data report **apparent** (in-sample) C; the honest
+> figure is the cross-validated one. Nomogram / calibration / DCA stay disabled, and model
+> freezing / frozen transfer is not done: the leakage-free cross-cohort ranking in stage 7
+> replaces it.
+
+# 1. Cohorts (ALS with duration, per region)
+
+```{r cohorts}
+dat <- load_cohort(COHORT)
+clinical <- build_clinical(dat)
+counts <- do.call(cbind, lapply(dat, `[[`, "counts"))[, clinical$Sample]
+vst_mat <- get_normalised(COHORT, clinical, counts)$vst
+sig_tab <- load_signature()
+ann <- data.frame(gene = sig_tab$Gene, direction = tolower(sig_tab$Direction),
+                  division = sig_tab$Matrisome_Division, stringsAsFactors = FALSE)
+prog_genes <- intersect(ann$gene, rownames(vst_mat))
+cat(sprintf("Signature genes in this cohort's VST: %d / %d\n", length(prog_genes), nrow(ann)))
+cohorts <- Filter(Negate(is.null), lapply(stats::setNames(unname(REGIONS), unname(REGIONS)),
+                                          function(rg) make_surv_cohort(clinical, vst_mat, prog_genes, rg)))
+for (rg in names(cohorts)) cat(sprintf("%-9s ALS with duration: %d\n", rg, nrow(cohorts[[rg]]$clin)))
+```
+
+# 2. Per-gene multivariable Cox
+
+Each gene alone, per 1 SD, adjusted for age at onset + onset site + sex (+ platform where it
+varies within the region).
+
+```{r per-gene-cox, fig.width=6, fig.height=8}
+pgcox <- lapply(names(cohorts), function(rg) {
+  r <- per_gene_cox(cohorts[[rg]]); r$region <- rg; r$FDR <- stats::p.adjust(r$p, "BH")
+  r <- dplyr::left_join(r, ann, by = "gene"); r <- r[order(r$p), ]
+  write_csv_safe(r, file.path(OUT, sprintf("per_gene_multivariate_cox_%s.csv", rg)))
+  cat(sprintf("%s: %d genes, %d FDR<0.05, %d p<0.05 & HR>1\n", rg, nrow(r),
+              sum(r$FDR < 0.05, na.rm = TRUE), sum(r$p < 0.05 & r$HR > 1, na.rm = TRUE)))
+  r
+}); names(pgcox) <- names(cohorts)
+## Forest, old D-notebook style (user preference 2026-10-02): regions stacked, top 15 genes
+## by p per region (strongest at the top), "HR (95% CI)" in the region colour, * = FDR < 0.05.
+## Layout knobs: FOREST_TOPN, FOREST_BASE (text size), FOREST_W / FOREST_H (inches, saved TIFF).
+FOREST_TOPN <- 15; FOREST_BASE <- 14; FOREST_W <- 6; FOREST_H <- 8
+top <- do.call(rbind, lapply(pgcox, function(r) utils::head(r[order(r$p), ], FOREST_TOPN)))
+top$sig     <- ifelse(top$FDR < 0.05, "*", "")
+top$hr_text <- sprintf("%.2f (%.2f–%.2f)%s", top$HR, top$HR_low, top$HR_high, top$sig)
+top$lab     <- factor(paste(top$region, top$gene, sep = "__"),
+                      levels = rev(unique(paste(top$region, top$gene, sep = "__"))))
+xmx <- max(top$HR_high, na.rm = TRUE); xmn <- min(top$HR_low, na.rm = TRUE)   # full CIs, nothing clipped
+p <- ggplot(top, aes(HR, lab, colour = region)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbar(aes(xmin = HR_low, xmax = HR_high), width = 0.25, linewidth = 0.7, orientation = "y") +
+  geom_point(size = 2.4) +
+  geom_text(aes(x = xmx * 1.05, label = hr_text), hjust = 0, size = 3, show.legend = FALSE) +
+  scale_x_log10(limits = c(xmn * 0.95, xmx * 1.5)) +
+  scale_y_discrete(labels = function(v) sub("^.*__", "", v)) +
+  scale_colour_manual(values = c(cervical = "#1f78b4", lumbar = "#33a02c")) +
+  facet_wrap(~ region, scales = "free_y", ncol = 1) +
+  labs(title = sprintf("%s per-gene multivariate Cox (top %d)", COHORT, FOREST_TOPN),
+       subtitle = "HR per 1 SD; adj. age at onset + onset site + sex\n(+ platform); * = FDR < 0.05",
+       x = "Hazard ratio (95% CI, log scale)", y = NULL) +
+  theme_bw(base_size = FOREST_BASE) + theme(legend.position = "none", plot.title.position = "plot")
+print(p); save_fig(p, file.path(PLOTS, "per_gene_multivariate_cox_forest.tiff"), FOREST_W, FOREST_H)
+```
+
+## 2.1 Proportional-hazards check of the per-gene Cox
+
+`survival::cox.zph` on every per-gene model (columns `PH_gene_p`, `PH_global_p` of the
+per-gene tables). Reported unadjusted, as a diagnostic; the AFT counterpart of the score models
+is in stage 3 sec.9.3.
+
+```{r per-gene-ph}
+ph_pg <- do.call(rbind, lapply(pgcox, function(r) data.frame(
+  region = r$region[1], n_genes = nrow(r),
+  PH_gene_flag = sum(r$PH_gene_p < PH_ALPHA, na.rm = TRUE),
+  PH_global_flag = sum(r$PH_global_p < PH_ALPHA, na.rm = TRUE),
+  nominal_hits = sum(r$p < 0.05, na.rm = TRUE),
+  nominal_hits_PH_flag = sum(r$p < 0.05 & r$PH_gene_p < PH_ALPHA, na.rm = TRUE),
+  flagged_hits = paste(r$gene[r$p < 0.05 & r$PH_gene_p < PH_ALPHA], collapse = ", "))))
+write_csv_safe(ph_pg, file.path(OUT, "per_gene_cox_PH_check.csv"))
+print(ph_pg, row.names = FALSE)
+panel_ph <- do.call(rbind, lapply(pgcox, function(r) r[r$gene %in% SHARED_PANEL, c("region", "gene", "HR", "p", "PH_gene_p")]))
+cat("\nShared-panel genes:\n"); print(panel_ph, row.names = FALSE, digits = 3)
+```
+
+# 3. Seven learners, repeated 5-fold CV within region
+
+Genes are standardised on each training fold and that transform is applied to the test fold.
+
+```{r ml-cv, fig.width=8, fig.height=4.5}
+learners <- make_learners()
+cat("Learners in play:", paste(names(learners), collapse = ", "), "\n")
+## cache key = the data itself + every setting, so any upstream change recomputes
+ML_KEY <- list(X = lapply(cohorts, `[[`, "X"), time = lapply(cohorts, `[[`, "time"),
+               learners = names(learners), seed = SEED)
+cv_all <- cached(file.path(OUT, "cache_ml_cv.Rdata"),
+                 key  = c(ML_KEY, reps = CV_REPS, k = CV_K, version = "oof+status"),
+                 expr = lapply(stats::setNames(names(cohorts), names(cohorts)),
+                               function(rg) cv_cindex(cohorts[[rg]], learners)))
+cv_res <- do.call(rbind, lapply(names(cv_all), function(rg)
+  if (!is.null(cv_all[[rg]]$cindex)) transform(cv_all[[rg]]$cindex, region = rg)))
+cv_status <- do.call(rbind, lapply(names(cv_all), function(rg) transform(cv_all[[rg]]$status, region = rg)))
+lost <- cv_status[cv_status$status != "ok", ]
+cat(sprintf("CV repeats completed: %d / %d%s\n", sum(cv_status$status == "ok"), nrow(cv_status),
+            if (nrow(lost)) " -- LOST repeats listed below" else " (no learner failed)"))
+if (nrow(lost)) print(lost, row.names = FALSE)
+cv_summ <- do.call(rbind, lapply(split(cv_res, list(cv_res$region, cv_res$learner), drop = TRUE), function(x)
+  data.frame(region = x$region[1], learner = x$learner[1],
+             cindex_cv = mean(x$cindex, na.rm = TRUE), cindex_sd = stats::sd(x$cindex, na.rm = TRUE))))
+cv_summ <- cv_summ[order(cv_summ$region, -cv_summ$cindex_cv), ]; rownames(cv_summ) <- NULL
+write_csv_safe(cv_summ, file.path(OUT, "ML_cv_cindex_by_learner.csv"))
+print(cv_summ, row.names = FALSE)
+ord <- names(sort(tapply(cv_res$cindex, cv_res$learner, mean, na.rm = TRUE)))
+hm <- cv_summ; hm$learner <- factor(hm$learner, levels = ord)
+p <- ggplot(hm, aes(region, learner, fill = cindex_cv)) + geom_tile(colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", cindex_cv)), size = 3.5) +
+  scale_fill_gradient2(low = "#4575B4", mid = "#FFFFBF", high = "#D73027", midpoint = 0.5,
+                       limits = c(0.35, 0.8), oob = scales::squish, name = "CV C-index") +
+  labs(title = sprintf("%s - cross-validated C-index (learner x region)", COHORT), x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) + theme(panel.grid = element_blank())
+print(p); save_fig(p, file.path(PLOTS, "ML_cv_cindex_heatmap.tiff"), 6, 4.5)
+```
+
+# 4. Lasso stability selection
+
+```{r stability, fig.width=8, fig.height=5}
+stab_raw <- cached(file.path(OUT, "cache_stability.Rdata"),
+                   key  = c(ML_KEY, B = STAB_B),
+                   expr = { set.seed(SEED)
+                     lapply(stats::setNames(names(cohorts), names(cohorts)), function(rg)
+                       stability_select(cohorts[[rg]]$X, cohorts[[rg]]$time, cohorts[[rg]]$event)) })
+stab <- lapply(names(cohorts), function(rg) {
+  st <- dplyr::left_join(stab_raw[[rg]], ann, by = "gene"); st$region <- rg
+  write_csv_safe(st, file.path(OUT, sprintf("stability_selection_%s.csv", rg)))
+  cat(sprintf("%s stable panel (freq >= %.0f%%): %s\n", rg, 100 * STAB_THRESH,
+              paste(st$gene[st$sel_freq >= STAB_THRESH], collapse = ", ")))
+  st
+}); names(stab) <- names(cohorts)
+sdf <- do.call(rbind, lapply(stab, function(s) utils::head(s, 15)))
+sdf$lab <- factor(paste(sdf$region, sdf$gene, sep = "__"), levels = rev(unique(paste(sdf$region, sdf$gene, sep = "__"))))
+p <- ggplot(sdf, aes(lab, sel_freq, fill = mean_coef > 0)) + geom_col() + coord_flip() +
+  geom_hline(yintercept = STAB_THRESH, linetype = "dashed", colour = "grey40") +
+  scale_x_discrete(labels = function(x) sub("^.*__", "", x)) +
+  scale_fill_manual(values = c(`TRUE` = "#E64B35", `FALSE` = "#4DBBD5"),
+                    labels = c(`TRUE` = "+coef (risk)", `FALSE` = "-coef (protective)"), name = NULL) +
+  facet_wrap(~ region, scales = "free_y") +
+  labs(title = sprintf("%s - Lasso stability selection (%d bootstraps)", COHORT, STAB_B), x = NULL,
+       y = "Selection frequency") + theme_bw(base_size = 10)
+print(p); save_fig(p, file.path(PLOTS, "stability_selection.tiff"), 8, 5)
+```
+
+# 5. Best and consensus model per region
+
+**Consensus** = mean of the z-scored risks of learners with CV C >= `r CONSENSUS_MIN_C` (all
+learners if fewer than two qualify). **KM, time-dependent ROC and the adjusted HR use the
+cross-validated (out-of-fold) consensus risk**: every patient is scored by models trained without
+them (section 3), averaged over the `r CV_REPS` repeats. Every learner is also refit on the full
+region data, for the coefficient table and the **apparent** (in-sample, optimistic) C, which is
+reported for reference only. Remaining optimism: the learners entering the consensus are chosen
+by their CV C on the same data.
+
+```{r ml-final, fig.width=6, fig.height=6}
+## full-data refits of all learners (slow: RSF, CoxBoost) -- cached
+fits <- cached(file.path(OUT, "cache_full_fits.Rdata"), key = c(ML_KEY, rule = "drop-constant-risk"), expr = {
+  set.seed(SEED)
+  lapply(stats::setNames(names(cohorts), names(cohorts)), function(rg) {
+    coh <- cohorts[[rg]]; s <- std_fit(coh$X); Xstd <- scale(coh$X, s$ctr, s$scl)
+    models <- list(); risks <- list()
+    for (nm in names(learners)) {
+      m <- tryCatch(learners[[nm]]$fit(Xstd, coh$time, coh$event), error = function(e) NULL); if (is.null(m)) next
+      p <- tryCatch(learners[[nm]]$risk(m, Xstd), error = function(e) NULL)
+      if (is.null(p) || any(!is.finite(p))) next
+      ## a constant risk (e.g. Lasso selecting no gene at lambda.min) has no ranking
+      ## information, and scale() turns it into NaN, which poisoned the consensus and
+      ## crashed the KM plot. Excluded and reported (latent in the old D code too).
+      if (stats::sd(p) == 0) { cat(sprintf("  [%s] %s risk is constant (no genes selected) - excluded\n", rg, nm)); next }
+      models[[nm]] <- m; risks[[nm]] <- as.numeric(p)
+    }
+    list(models = models, risks = risks)
+  })
+})
+perf_rows <- list(); coef_tabs <- list(); status_rows <- list()
+for (rg in names(cohorts)) {
+  coh <- cohorts[[rg]]; tm <- coh$time; ev <- coh$event
+  models <- fits[[rg]]$models; risks <- fits[[rg]]$risks
+  cvm <- cv_summ[cv_summ$region == rg, ]
+  ## per-learner status: CV repeats completed + whether the full-data refit is usable
+  stt <- cv_status[cv_status$region == rg, ]
+  status_rows[[rg]] <- data.frame(region = rg, learner = names(learners),
+    cv_reps_ok = sapply(names(learners), function(nm) sum(stt$learner == nm & stt$status == "ok")),
+    cv_folds_null_model = sapply(names(learners), function(nm) sum(stt$null_folds[stt$learner == nm])),
+    cindex_cv = round(cvm$cindex_cv[match(names(learners), cvm$learner)], 3),
+    full_fit = ifelse(names(learners) %in% names(risks), "ok", "excluded: constant risk / fit error"))
+  ## best = highest CV C among learners whose full-data refit is usable
+  cvm_ok <- cvm[cvm$learner %in% names(risks), ]
+  best_nm <- cvm_ok$learner[which.max(cvm_ok$cindex_cv)]
+  keep_cons <- intersect(cvm$learner[cvm$cindex_cv >= CONSENSUS_MIN_C], names(risks))
+  if (length(keep_cons) < 2) keep_cons <- intersect(cvm$learner, names(risks))
+  cons_app <- rowMeans(sapply(keep_cons, function(nm) as.numeric(scale(risks[[nm]]))))  # apparent
+  cons_risk <- oof_consensus(cv_all[[rg]]$oof, keep_cons)                                # cross-validated
+  app <- c(sapply(names(risks), function(nm) cidx(tm, ev, risks[[nm]])), consensus = cidx(tm, ev, cons_app))
+  cat(sprintf("\n== %s == best CV learner: %s | consensus of %s\n", rg, best_nm, paste(keep_cons, collapse = "+")))
+  cat(sprintf("consensus C: cross-validated %.3f | apparent %.3f\n", cidx(tm, ev, cons_risk), app[["consensus"]]))
+  cat("apparent C per learner (in-sample, optimistic):\n"); print(round(app, 3))
+
+  lin <- intersect(c("Lasso", "Enet", "Ridge"), names(models))
+  if (length(lin)) {
+    lc <- cvm[cvm$learner %in% lin, ]; lin_best <- if (nrow(lc)) lc$learner[which.max(lc$cindex_cv)] else lin[1]
+    co <- as.matrix(stats::coef(models[[lin_best]], s = "lambda.min"))
+    gt <- data.frame(gene = rownames(co), coef = co[, 1]); gt <- gt[gt$coef != 0, ]
+    gt <- dplyr::left_join(gt, ann, by = "gene"); gt <- gt[order(-abs(gt$coef)), ]
+    write_csv_safe(gt, file.path(OUT, sprintf("signature_coefficients_%s_%s.csv", rg, lin_best)))
+    coef_tabs[[rg]] <- gt
+  }
+
+  head_name <- sprintf("CV consensus (%s)", paste(keep_cons, collapse = "+"))
+  roc <- time_roc(tm, ev, cons_risk)
+  if (!is.null(roc)) save_fig(time_roc_plot(roc, sprintf("%s %s - time-dependent ROC (out-of-fold risk)", COHORT, rg)),
+                              file.path(PLOTS, sprintf("ML_ROC_%s.tiff", rg)), 6, 5.2)
+  pk <- km_plot(tm, ev, cons_risk, sprintf("%s %s - %s", COHORT, rg, head_name),
+                subtitle = "risk = out-of-fold prediction (each patient scored by models that did not see them)")
+  print(pk); save_fig(pk, file.path(PLOTS, sprintf("ML_KM_%s.tiff", rg)), 6, 6)
+
+  cl <- coh$clin
+  dcox <- data.frame(time = tm, event = ev, risk_z = as.numeric(scale(cons_risk)),
+                     age_onset = cl$disease_onset, onset_site = onset_factor(cl$Onset_site),
+                     sex = factor(cl$Sex), platform = factor(cl$platform))
+  rc <- c("risk_z", if (stats::sd(dcox$age_onset, na.rm = TRUE) > 0) "age_onset",
+          if (nlevels(droplevels(dcox$onset_site)) >= 2) "onset_site",
+          if (nlevels(droplevels(dcox$sex)) >= 2) "sex", if (nlevels(droplevels(dcox$platform)) >= 2) "platform")
+  fitc <- tryCatch(survival::coxph(stats::as.formula(paste("survival::Surv(time, event) ~", paste(rc, collapse = " + "))),
+                                   data = dcox), error = function(e) NULL)
+  if (!is.null(fitc)) print(summary(fitc)$conf.int)
+
+  hl <- ifelse(cons_risk >= stats::median(cons_risk), "high", "low")
+  aucv <- if (!is.null(roc)) stats::setNames(roc$AUC, roc$times) else NULL
+  perf_rows[[rg]] <- data.frame(
+    region = rg, n = length(tm), best_learner = best_nm,
+    cindex_cv_best = round(cvm$cindex_cv[match(best_nm, cvm$learner)], 3),
+    consensus_learners = paste(keep_cons, collapse = "+"),
+    cindex_cv_consensus = round(cidx(tm, ev, cons_risk), 3),
+    cindex_apparent_consensus = round(unname(app["consensus"]), 3),
+    consensus_multivar_HR = if (!is.null(fitc)) round(summary(fitc)$conf.int["risk_z", 1], 3) else NA,
+    KM_logrank_p = signif(attr(pk, "logrank_p"), 3),
+    median_surv_high = stats::median(tm[hl == "high"]), median_surv_low = stats::median(tm[hl == "low"]),
+    AUC_18mo = if (!is.null(aucv) && "18" %in% names(aucv)) round(aucv[["18"]], 3) else NA_real_,
+    AUC_36mo = if (!is.null(aucv) && "36" %in% names(aucv)) round(aucv[["36"]], 3) else NA_real_,
+    AUC_54mo = if (!is.null(aucv) && "54" %in% names(aucv)) round(aucv[["54"]], 3) else NA_real_)
+}
+perf_tab <- do.call(rbind, perf_rows)
+write_csv_safe(perf_tab, file.path(OUT, "model_performance_by_region.csv"))
+print(perf_tab, row.names = FALSE)
+learner_status <- do.call(rbind, status_rows); rownames(learner_status) <- NULL
+write_csv_safe(learner_status, file.path(OUT, "ML_learner_status.csv"))
+print(learner_status, row.names = FALSE)
+```
+
+# 6. Shared replicated panel (pre-specified; derived in stage 7)
+
+`r paste(SHARED_PANEL, collapse = ", ")` -- equal-weight mean of within-region z-scores. **Selected
+and evaluated on the same four datasets, so these are resubstitution estimates**, not validation.
+
+```{r shared-panel, fig.width=6, fig.height=6}
+panel_here <- intersect(SHARED_PANEL, rownames(vst_mat))
+cat(sprintf("Shared panel genes present: %d/%d\n", length(panel_here), length(SHARED_PANEL)))
+shared_tab <- do.call(rbind, lapply(names(cohorts), function(rg) {
+  coh <- cohorts[[rg]]; tm <- coh$time; ev <- coh$event
+  score <- panel_score(vst_mat, panel_here, coh$clin$Sample)
+  fit <- tryCatch(survival::coxph(survival::Surv(tm, ev) ~ score), error = function(e) NULL)
+  hr <- if (!is.null(fit)) summary(fit)$conf.int["score", ] else rep(NA_real_, 4)
+  pk <- km_plot(tm, ev, score, sprintf("%s %s - shared panel", COHORT, rg))
+  print(pk); save_fig(pk, file.path(PLOTS, sprintf("SharedPanel_KM_%s.tiff", rg)), 6, 6)
+  roc <- time_roc(tm, ev, score, EVAL_TIMES)
+  if (!is.null(roc)) save_fig(time_roc_plot(roc, sprintf("%s %s - shared panel time-ROC", COHORT, rg)),
+                              file.path(PLOTS, sprintf("SharedPanel_ROC_%s.tiff", rg)), 6, 5.2)
+  grp <- ifelse(score >= stats::median(score), "high", "low")
+  data.frame(region = rg, n = length(tm), cindex = round(cidx(tm, ev, score), 3),
+             HR = round(hr[1], 2), HR_low = round(hr[3], 2), HR_high = round(hr[4], 2),
+             KM_logrank_p = signif(attr(pk, "logrank_p"), 3),
+             time_AUC = if (!is.null(roc)) paste(round(roc$AUC[roc$times > 0], 3), collapse = " / ") else NA,
+             median_surv_high = stats::median(tm[grp == "high"]), median_surv_low = stats::median(tm[grp == "low"]))
+}))
+write_csv_safe(shared_tab, file.path(OUT, "shared_panel_performance.csv"))
+print(shared_tab, row.names = FALSE)
+```
+
+# 7. Export for the cross-cohort ranking (stage 7)
+
+Raw VST on the signature genes, per region -- the replacement for the old hand-copied
+`discovery_datasets_for_crosscohort.Rdata`.
+
+```{r export}
+datasets <- lapply(cohorts, function(c) list(X = c$X, time = c$time, event = c$event,
+                                             samples = c$clin$Sample, subjects = c$clin$Subject))
+write_csv_safe(data.frame(region = names(cohorts), ALS_with_duration = sapply(cohorts, function(c) nrow(c$clin))),
+               file.path(OUT, "n_samples_prognostic.csv"))
+saveRDS(list(cohort = COHORT, datasets = datasets, prog_genes = prog_genes, annotation = ann,
+             per_gene_cox = pgcox, cv_summ = cv_summ, stability = stab, performance = perf_tab,
+             shared_panel = shared_tab),
+        file.path(OUT, "prognostic_stage.rds"))
+sessionInfo()
+```
