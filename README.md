@@ -128,13 +128,6 @@ as tied: their mean held-out C-indices differ by less than one SD. Exact package
 Hyperparameters: glmnet lambda.min by inner 10-fold CV (Enet alpha 0.5); RSF 500 trees;
 CoxBoost 100 steps; plsRcox 2 components; superpc threshold 1.0, 1 component.
 
-Drop-in sentence: "The association of the complete 142-gene matrisome-DEG signature with disease
-duration was further evaluated using a machine-learning framework comprising seven survival learners --
-LASSO-, ridge- and elastic-net-penalized Cox regression (glmnet vX.X), random survival forests
-(randomForestSRC vX.X), CoxBoost (vX.X), partial least squares Cox regression (plsRcox vX.X)
-and supervised principal components (superpc vX.X) -- with discrimination assessed by Harrell's
-concordance index under repeated cross-validation (survival vX.X)."
-
 **Shared replicated panel:** PLAU, HTRA4, CTSB, CTSL, CTSZ, HPSE (6 genes with the 142-gene
 signature; CTSH and CTSS dropped) -- per-gene Cox p < 0.05 and HR > 1 in all four cohort x
 region analyses (re-derived in stage 4.2). Selected and
